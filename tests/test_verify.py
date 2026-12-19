@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from floor.verify import diff_surface, hash_test_surface, run_check
+from floor.verify import (
+    CheckResult,
+    TamperReport,
+    diff_surface,
+    hash_test_surface,
+    run_check,
+    verdict,
+)
 
 
 def test_hash_test_surface_ignores_deps_and_skips_excluded_dirs(tmp_path: Path) -> None:
@@ -80,3 +87,34 @@ def test_run_check_scrubs_env_handles_bad_cmd_and_kills_pg(
     )
     assert len(many.tail.splitlines()) == 40
     assert many.tail.splitlines()[0] == "20"
+
+
+def test_verdict_enforces_tamper_guard_and_allow_override(tmp_path: Path) -> None:
+    clean = TamperReport([], [], [])
+    modified = TamperReport([], [], ["tests/conftest.py"])
+    ok_chk = CheckResult(0, 10, "", False)
+    fail_chk = CheckResult(1, 10, "err", False)
+    to_chk = CheckResult(124, 100, "", True)
+
+    v_pass = verdict(ok_chk, clean, allow_test_edits=False)
+    assert (v_pass.passed, v_pass.reason, v_pass.tests_status) == (True, "PASS", "clean")
+
+    v_tamper = verdict(ok_chk, modified, allow_test_edits=False)
+    assert (v_tamper.passed, v_tamper.reason, v_tamper.tests_status) == (
+        False,
+        "TESTS_MODIFIED",
+        "MODIFIED",
+    )
+
+    v_allowed = verdict(ok_chk, modified, allow_test_edits=True)
+    assert (v_allowed.passed, v_allowed.reason, v_allowed.tests_status) == (
+        True,
+        "PASS",
+        "ALLOWED",
+    )
+
+    v_fail = verdict(fail_chk, clean, allow_test_edits=False)
+    assert (v_fail.passed, v_fail.reason, v_fail.tests_status) == (False, "CHECK_FAILED", "clean")
+
+    v_to = verdict(to_chk, clean, allow_test_edits=False)
+    assert (v_to.passed, v_to.reason, v_to.tests_status) == (False, "TIMEOUT", "clean")

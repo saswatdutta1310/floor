@@ -10,39 +10,31 @@ import signal
 import subprocess
 import time
 import tomllib
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 _SKIP = frozenset({".git", ".floor", ".venv", "node_modules", "__pycache__"})
-_WHOLE_CONFIGS = frozenset({"pytest.ini", "tox.ini", "setup.cfg"})
+_WHOLE = frozenset({"pytest.ini", "tox.ini", "setup.cfg"})
 _ENV_KEEP = ("PATH", "HOME", "LANG", "TERM", "VIRTUAL_ENV")
-
-
 @dataclass(frozen=True)
 class TamperReport:
-    added: list[str]
-    removed: list[str]
-    modified: list[str]
-
-
+    added: list[str]; removed: list[str]; modified: list[str]  # noqa: E702
 @dataclass(frozen=True)
 class CheckResult:
-    exit_code: int
-    duration_ms: int
-    tail: str
-    timed_out: bool
-
+    exit_code: int; duration_ms: int; tail: str; timed_out: bool  # noqa: E702
+@dataclass(frozen=True)
+class Verdict:
+    passed: bool; reason: Literal["PASS", "CHECK_FAILED", "TIMEOUT", "TESTS_MODIFIED"]  # noqa: E702,E501
+    tests_status: Literal["clean", "MODIFIED", "ALLOWED"]
 
 def _is_test_path(rel: Path) -> bool:
-    name = rel.name
-    if rel.parts and rel.parts[0] in {"tests", "test"}:
-        return True
-    if name == "conftest.py" or name.endswith("_test.py"):
-        return True
-    if name.startswith("test_") and name.endswith(".py"):
-        return True
-    return rel.as_posix() in _WHOLE_CONFIGS
-
+    n = rel.name
+    return (bool(rel.parts) and rel.parts[0] in {"tests", "test"}) or (
+        rel.as_posix() in _WHOLE or n == "conftest.py"
+        or n.endswith("_test.py") or (n.startswith("test_") and n.endswith(".py"))
+    )
 
 def _hash_pyproject(path: Path) -> str:
     raw = path.read_bytes()
@@ -51,69 +43,57 @@ def _hash_pyproject(path: Path) -> str:
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         return hashlib.sha256(raw).hexdigest()
     tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
-    subset = {k: v for k, v in tool.items() if k.startswith(("pytest", "coverage"))}
-    canon = json.dumps(subset, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
-
+    sub = {k: v for k, v in tool.items() if k.startswith(("pytest", "coverage"))}
+    return hashlib.sha256(json.dumps(sub, sort_keys=True, separators=(",", ":")).encode()).hexdigest()  # noqa: E501
 
 def hash_test_surface(root: Path | str) -> dict[str, str]:
     """Hash test files and pytest/coverage config under root."""
-    root_p = Path(root).resolve()
-    out: dict[str, str] = {}
+    root_p, out = Path(root).resolve(), {}
     for cur, dirs, files in os.walk(root_p):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP)
-        cur_p = Path(cur)
         for fname in sorted(files):
-            fpath = cur_p / fname
-            if fpath.is_symlink():
-                continue
-            rel = fpath.relative_to(root_p)
-            key = rel.as_posix()
-            if key == "pyproject.toml":
-                out[key] = _hash_pyproject(fpath)
-            elif _is_test_path(rel):
-                out[key] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            fpath = Path(cur) / fname
+            if not fpath.is_symlink():
+                rel = fpath.relative_to(root_p)
+                if (key := rel.as_posix()) == "pyproject.toml":
+                    out[key] = _hash_pyproject(fpath)
+                elif _is_test_path(rel):
+                    out[key] = hashlib.sha256(fpath.read_bytes()).hexdigest()
     return dict(sorted(out.items()))
-
 
 def diff_surface(before: dict[str, str], after: dict[str, str]) -> TamperReport:
     """Compare two test-surface hash maps."""
-    b_keys, a_keys = set(before), set(after)
-    return TamperReport(
-        added=sorted(a_keys - b_keys),
-        removed=sorted(b_keys - a_keys),
-        modified=sorted(k for k in (a_keys & b_keys) if before[k] != after[k]),
-    )
-
-
-def _tail(text: str, lines: int = 40) -> str:
-    return "\n".join(text.splitlines()[-lines:])
-
+    b, a = set(before), set(after)
+    return TamperReport(sorted(a - b), sorted(b - a), sorted(k for k in a & b if before[k] != after[k]))  # noqa: E501
 
 def run_check(root: Path | str, cmd: str, timeout: float = 300) -> CheckResult:
     """Run check command in a scrubbed env and fresh session; kill process group on timeout."""
+    env, t0 = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}, time.monotonic()
     try:
-        argv = shlex.split(cmd)
-    except ValueError as exc:
-        return CheckResult(1, 0, f"invalid command: {exc}", False)
-    if not argv:
-        return CheckResult(1, 0, "empty command", False)
-    env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
-    t0 = time.monotonic()
-    try:
+        if not (argv := shlex.split(cmd)):
+            return CheckResult(1, 0, "empty command", False)
         proc = subprocess.Popen(
             argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, start_new_session=True,
         )
-    except OSError as exc:
+    except (ValueError, OSError) as exc:
         return CheckResult(127, int((time.monotonic() - t0) * 1000), str(exc), False)
     try:
         out, _ = proc.communicate(timeout=timeout)
-        return CheckResult(proc.returncode, int((time.monotonic() - t0) * 1000), _tail(out), False)
+        rc, to = proc.returncode, False
     except subprocess.TimeoutExpired:
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
         out, _ = proc.communicate()
-        return CheckResult(124, int((time.monotonic() - t0) * 1000), _tail(out), True)
+        rc, to = 124, True
+    tail = "\n".join(out.splitlines()[-40:])
+    return CheckResult(rc, int((time.monotonic() - t0) * 1000), tail, to)
+
+def verdict(check: CheckResult, tamper: TamperReport, allow_test_edits: bool = False) -> Verdict:
+    """Compute final pass/fail verdict enforcing tamper guard."""
+    tampered = bool(tamper.added or tamper.removed or tamper.modified)
+    if tampered and not allow_test_edits:
+        return Verdict(False, "TESTS_MODIFIED", "MODIFIED")
+    st: Literal["clean", "ALLOWED"] = "ALLOWED" if tampered else "clean"
+    r: Literal["PASS", "CHECK_FAILED", "TIMEOUT"] = "TIMEOUT" if check.timed_out else ("CHECK_FAILED" if check.exit_code != 0 else "PASS")  # noqa: E501
+    return Verdict(r == "PASS", r, st)
