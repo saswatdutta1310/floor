@@ -1,0 +1,53 @@
+"""Tests for workspace snapshot and restore."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from floor.snapshot import CopyBackend, SnapshotError
+
+
+def test_copy_backend_take_and_restore_byte_identical(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"hello\n")
+    (root / "sub").mkdir()
+    (root / "sub" / "script.sh").write_bytes(b"#!/bin/sh\necho hi\n")
+    os.chmod(root / "sub" / "script.sh", 0o755)
+    (root / "link.txt").symlink_to("a.txt")
+    (root / ".env").write_text("SECRET=123\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+
+    backend = CopyBackend()
+    snap_id = backend.take(root, "task-1")
+    assert not (root / ".floor" / "snaps" / "task-1" / "files" / ".env").exists()
+
+    (root / "a.txt").write_bytes(b"modified\n")
+    (root / "sub" / "script.sh").unlink()
+    (root / "link.txt").unlink()
+    (root / "created.txt").write_text("new file\n")
+    (root / ".env").write_text("SECRET=456\n")
+
+    backend.restore(root, snap_id)
+
+    assert (root / "a.txt").read_bytes() == b"hello\n"
+    assert (root / "sub" / "script.sh").read_bytes() == b"#!/bin/sh\necho hi\n"
+    assert ((root / "sub" / "script.sh").stat().st_mode & 0o777) == 0o755
+    assert (root / "link.txt").is_symlink()
+    assert os.readlink(root / "link.txt") == "a.txt"
+    assert not (root / "created.txt").exists()
+    assert (root / ".env").read_text() == "SECRET=456\n"
+    assert (root / ".git" / "HEAD").read_text() == "ref: refs/heads/main\n"
+
+
+def test_copy_backend_refuses_over_200mb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import floor.snapshot as snap_mod
+
+    monkeypatch.setattr(snap_mod, "_MAX_BYTES", 10)
+    (tmp_path / "big.bin").write_bytes(b"0" * 11)
+    with pytest.raises(SnapshotError, match="200 MB"):
+        CopyBackend().take(tmp_path, "task-big")
