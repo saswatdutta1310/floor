@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import io
 import sys
@@ -128,3 +129,68 @@ def test_approve_tty_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(sys, "platform", "win32")
     assert approve("Run?") is False
+
+
+def test_canonical_path_escapes_and_inside_absolute(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    sub = root / "sub"
+    sub.mkdir()
+    inside = sub / "ok.txt"
+    inside.write_text("ok")
+
+    # Absolute path inside root is allowed; outside root is rejected.
+    assert canonical_path(root, inside) == inside.resolve()
+    with pytest.raises(PolicyError, match="escapes root"):
+        canonical_path(root, "/etc/passwd")
+
+    # Symlinked directory escaping root is rejected even when accessed via child path.
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "secret.txt").write_text("secret")
+    (root / "dir_link").symlink_to(outside_dir)
+    with pytest.raises(PolicyError, match="escapes root"):
+        canonical_path(root, "dir_link/secret.txt")
+
+    # Symlink file pointing to /etc/passwd is rejected.
+    (root / "passwd_link").symlink_to("/etc/passwd")
+    with pytest.raises(PolicyError, match="escapes root"):
+        canonical_path(root, "passwd_link")
+
+
+def test_denied_subpath_env_example_and_id_rsa_pub() -> None:
+    assert denied("./sub/../.env") is not None
+    assert denied(".env.example") is None
+    # Conservative choice: id_rsa.pub is denied along with id_rsa to avoid leaking SSH metadata.
+    assert denied("id_rsa.pub") is not None
+
+
+def test_scan_text_false_positives_and_known_limitations() -> None:
+    normal_code = (
+        'url = "https://api.example.com/v1/sk-short"\n'
+        'sha = "d43e9ca8f9210a3e9ca8f9210a3e9ca8f9210a3e"\n'
+        'header = "-----BEGIN PUBLIC KEY-----"\n'
+        'prefix = "AKIA12345"\n'
+        'gh_short = "ghp_tooshort"\n'
+    )
+    assert scan_text(normal_code) == []
+
+    # Known limitation: secrets split across lines are not matched.
+    split_secret = "AKIA12345678\n90ABCDEF"
+    assert scan_text(split_secret) == []
+
+    # Known limitation: base64-encoded secrets are not decoded or matched.
+    encoded = base64.b64encode(b"AKIA1234567890ABCDEF").decode()
+    assert scan_text(encoded) == []
+
+
+def test_blast_tracker_same_file_and_deletes() -> None:
+    bt = BlastTracker(max_files=1, max_lines=30)
+    for _ in range(10):
+        assert bt.record("same.py", 1, 1) == "allow"
+    assert len(bt.files) == 1
+    assert bt.lines == 20
+
+    # Deletions count toward the line budget.
+    assert bt.record("same.py", 0, 11) == "pause"
+    assert bt.lines == 31
