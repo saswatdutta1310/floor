@@ -6,7 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from floor.policy import BlastTracker, PolicyError, canonical_path, denied, redact, scan_text
+from floor.policy import (
+    BlastTracker,
+    PolicyError,
+    canonical_path,
+    classify_command,
+    denied,
+    redact,
+    scan_text,
+)
 
 
 def test_canonical_path_allows_inside_and_rejects_escapes(tmp_path: Path) -> None:
@@ -67,3 +75,16 @@ def test_blast_tracker_pauses_on_file_or_line_limit() -> None:
 
     bt2 = BlastTracker(max_files=5, max_lines=10)
     assert bt2.record("a.py", 6, 5) == "pause"
+
+
+def test_classify_command_tokens_metachars_and_sudo() -> None:
+    allow = ["pytest", "python -m pytest", "git status", "git diff"]
+    assert classify_command("pytest -q tests/", allow) == "allow"
+    assert classify_command(["python", "-m", "pytest"], allow) == "allow"
+    assert classify_command("git status -s", allow) == "allow"
+    assert classify_command("pytest_evil", allow) == "prompt"
+    assert classify_command("git push", allow) == "prompt"
+    assert classify_command("pytest -q && rm -rf /", allow) == "prompt"
+    assert classify_command("git status | cat", allow) == "prompt"
+    assert classify_command("sudo pytest", allow) == "deny"
+    assert classify_command("su root", allow) == "deny"

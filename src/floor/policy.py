@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -90,3 +92,26 @@ class BlastTracker:
         if len(self.files) > self.max_files or self.lines > self.max_lines:
             return "pause"
         return "allow"
+
+
+_META = frozenset({";", "&&", "||", "|", ">", "<"})
+_DENY_CMDS = frozenset({"sudo", "su"})
+
+
+def classify_command(
+    argv: str | Sequence[str], allow: Sequence[str]
+) -> Literal["allow", "prompt", "deny"]:
+    """Classify a command as allow, prompt, or deny using whole-token matching."""
+    try:
+        tokens = shlex.split(argv) if isinstance(argv, str) else list(argv)
+    except ValueError:
+        return "prompt"
+    if not tokens or any(tok in _DENY_CMDS for tok in tokens):
+        return "deny"
+    if any(tok in _META for tok in tokens):
+        return "prompt"
+    for entry in allow:
+        prefix = shlex.split(entry)
+        if len(tokens) >= len(prefix) and tokens[: len(prefix)] == prefix:
+            return "allow"
+    return "prompt"
