@@ -171,15 +171,19 @@ def test_run_check_kills_grandchildren_handles_crlf_and_pytest_exit5(tmp_path: P
     assert res_to.timed_out is True
     assert res_to.exit_code == 124
     gc_pid = int(pid_file.read_text())
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
+
+    def _is_dead(pid: int) -> bool:
         try:
-            os.kill(gc_pid, 0)
-            time.sleep(0.02)
+            os.kill(pid, 0)
         except ProcessLookupError:
-            break
-    with pytest.raises(ProcessLookupError):
-        os.kill(gc_pid, 0)
+            return True
+        stat = Path(f"/proc/{pid}/stat")
+        return stat.exists() and stat.read_text().split()[2] == "Z"
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not _is_dead(gc_pid):
+        time.sleep(0.02)
+    assert _is_dead(gc_pid)
 
     crlf = run_check(
         tmp_path,
