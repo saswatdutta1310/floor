@@ -8,8 +8,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from floor.cli import app
 from floor.config import doctor
+from floor.db import append, connect
 
 
 def _write_remote_config(root: Path) -> None:
@@ -67,3 +70,39 @@ def test_doctor_tty_and_windows_warnings(
     assert checks["tty"].status == "warn"
     assert "fail closed" in checks["tty"].detail
     assert checks["platform"].status == "warn"
+
+
+def test_cli_doctor_empty_dir_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    runner = CliRunner()
+
+    ver = runner.invoke(app, ["--version"])
+    assert ver.exit_code == 0
+    assert "0.1.0" in ver.output
+
+    res = runner.invoke(app, ["doctor", "--root", str(tmp_path)])
+    assert res.exit_code == 1
+    assert "Starter floor.toml:" in res.output
+
+
+def test_cli_verify_log_ok_and_tampered(tmp_path: Path) -> None:
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    append(conn, "t1", "task_start", {"goal": "x"}, ts_ms=1)
+    conn.close()
+
+    runner = CliRunner()
+    ok_res = runner.invoke(app, ["verify-log", "t1", "--db", str(db_path)])
+    assert ok_res.exit_code == 0
+    assert "ok count=1" in ok_res.output
+
+    conn = connect(db_path)
+    conn.execute("DROP TRIGGER events_no_update")
+    conn.execute("UPDATE events SET data = '{\"goal\":\"y\"}' WHERE task_id = 't1' AND seq = 0")
+    conn.close()
+
+    bad_res = runner.invoke(app, ["verify-log", "t1", "--db", str(db_path)])
+    assert bad_res.exit_code == 1
+    assert "bad seq=0" in bad_res.output
