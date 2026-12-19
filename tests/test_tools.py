@@ -21,7 +21,7 @@ def _ctx(tmp_path: Path, approve=lambda _: False, max_files: int = 5, max_lines:
 
 
 def test_read_limits_and_redaction(tmp_path: Path) -> None:
-    assert {s["function"]["name"] for s in SCHEMAS} == {"read", "search"}
+    assert {s["function"]["name"] for s in SCHEMAS} == {"read", "search", "edit"}
     ctx = _ctx(tmp_path)
     (tmp_path / "big.txt").write_text("\n".join(f"line {i}" for i in range(1, 500)), encoding="utf-8")  # noqa: E501
     res = dispatch(ctx, "read", {"path": "big.txt", "start": 1, "end": 450})
@@ -46,4 +46,20 @@ def test_search_filters_binaries_excludes_and_caps_matches(tmp_path: Path) -> No
     lines = dispatch(ctx, "search", {"pattern": "hit_"}).splitlines()
     assert len(lines) == 50 and all(line.startswith("a.py:") for line in lines)
     assert "invalid regex" in json.loads(dispatch(ctx, "search", {"pattern": "["}))["error"]
+    ctx.conn.close()
+
+
+def test_edit_exact_ambiguous_create_and_tamper(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path, approve=lambda _: False)
+    (tmp_path / "dup.py").write_text("x = 1\ny = 2\nx = 1\n", encoding="utf-8")
+    amb = json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "x = 1", "new": "x = 9"}))
+    assert amb["error"] == "ambiguous" and amb["lines"] == [1, 3]
+    assert json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "missing", "new": "z"}))["error"] == "no_match"  # noqa: E501
+    assert "only allowed" in json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "", "new": "a"}))["error"]  # noqa: E501
+    assert json.loads(dispatch(ctx, "edit", {"path": "new.py", "old": "", "new": "a = 1\n"}))["ok"]
+    assert "policy_block" in json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "y = 2", "new": "AKIAIOSFODNN7EXAMPLE"}))["error"]  # noqa: E501
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_x.py").write_text("assert False\n", encoding="utf-8")
+    dispatch(ctx, "edit", {"path": "tests/test_x.py", "old": "False", "new": "True"})
+    assert any(e.kind == "tamper" for e in db.iter_events(ctx.conn, "t1"))
     ctx.conn.close()

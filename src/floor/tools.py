@@ -11,12 +11,14 @@ from typing import Any
 
 from floor import db, policy
 from floor.config import Config
+from floor.verify import _is_test_path
 
 _EXCLUDES = frozenset({".git", ".floor", "node_modules", ".venv", "__pycache__"})
 _S, _I = {"type": "string"}, {"type": "integer"}
 _SPEC = (
     ("read", "Read file (max 400 lines/20KB).", {"path": _S, "start": _I, "end": _I}, ["path"]),
     ("search", "Regex search (max 50 matches).", {"pattern": _S, "path": _S}, ["pattern"]),
+    ("edit", "Exact replace (old='' creates file).", {"path": _S, "old": _S, "new": _S}, ["path", "old", "new"]),  # noqa: E501
 )
 SCHEMAS: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": n, "description": d,
@@ -39,6 +41,12 @@ def _safe_path(ctx: ToolContext, path: str) -> tuple[Path, Path]:
     if reason := (policy.denied(path) or policy.denied(rel := target.relative_to(ctx.root))):
         raise policy.PolicyError(reason)
     return target, rel
+
+def _approve(ctx: ToolContext, kind: str, detail: dict[str, Any], prompt: str) -> None:
+    ok = ctx.approve(prompt)
+    db.append(ctx.conn, ctx.task_id, "approval", {"kind": kind, **detail, "approved": ok})
+    if not ok:
+        raise policy.PolicyError(f"{kind} approval denied")
 
 def _read(ctx: ToolContext, path: str, start: int = 1, end: int | None = None) -> str:
     target, _ = _safe_path(ctx, path)
@@ -71,7 +79,32 @@ def _search(ctx: ToolContext, pattern: str, path: str = ".") -> str:
                     return "\n".join(matches)
     return "\n".join(matches)
 
-_HANDLERS: dict[str, Callable[..., Any]] = {"read": _read, "search": _search}
+def _edit(ctx: ToolContext, path: str, old: str, new: str) -> str:
+    target, rel = _safe_path(ctx, path)
+    rel_p = rel.as_posix()
+    if findings := policy.scan_text(new):
+        raise policy.PolicyError(f"secret detected in edit: {findings[0].kind}")
+    if old == "":
+        if target.exists():
+            return _err("old='' is only allowed to create a new file")
+        updated, added, removed = new, len(new.splitlines()), 0
+    else:
+        if not target.is_file():
+            return _err(f"file not found: {path}")
+        content, locs, pos = target.read_text(encoding="utf-8"), [], 0
+        while (idx := content.find(old, pos)) != -1:
+            locs.append(content.count("\n", 0, idx) + 1); pos = idx + max(1, len(old))  # noqa: E702
+        if not locs or len(locs) > 1:
+            return _err("no_match") if not locs else _err("ambiguous", lines=locs)
+        updated, added, removed = content.replace(old, new, 1), len(new.splitlines()), len(old.splitlines())  # noqa: E501
+    if ctx.tracker.record(rel_p, added, removed) == "pause":
+        _approve(ctx, "blast_radius", {"path": rel_p}, f"Allow edit to {rel_p}?")
+    target.parent.mkdir(parents=True, exist_ok=True); target.write_text(updated, encoding="utf-8")  # noqa: E702
+    if rel_p in ctx.test_surface or _is_test_path(rel) or rel_p == "pyproject.toml":
+        db.append(ctx.conn, ctx.task_id, "tamper", {"path": rel_p})
+    return json.dumps({"ok": True, "path": rel_p})
+
+_HANDLERS: dict[str, Callable[..., Any]] = {"read": _read, "search": _search, "edit": _edit}
 
 def dispatch(ctx: ToolContext, name: str, args: dict[str, Any]) -> Any:
     """Validate policy, execute a tool call, and append ledger events."""
