@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 from fake_server import FakeServer
 
-from floor import db, snapshot
+from floor import db
 from floor.agent import run_task
 from floor.config import Config, Provider
 
 FIXTURE = Path(__file__).parent / "fixtures" / "offbyone"
-PYTEST_CMD = f"{sys.executable} -m pytest -q"
+PYTEST_CMD = f"{sys.executable} -B -m pytest -q"
 
 
 def _tc(name: str, args: dict, tc_id: str = "tc1") -> dict:
@@ -46,7 +46,7 @@ def _cfg(local_url: str, remote_url: str | None = None) -> Config:
 
 def _setup_ws(tmp_path: Path, fixture: Path = FIXTURE) -> Path:
     ws = tmp_path / "ws"
-    shutil.copytree(fixture, ws)
+    shutil.copytree(fixture, ws, ignore=shutil.ignore_patterns("__pycache__"))
     return ws
 
 
