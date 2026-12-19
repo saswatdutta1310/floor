@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
+import io
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +12,7 @@ import pytest
 from floor.policy import (
     BlastTracker,
     PolicyError,
+    approve,
     canonical_path,
     classify_command,
     denied,
@@ -88,3 +92,39 @@ def test_classify_command_tokens_metachars_and_sudo() -> None:
     assert classify_command("git status | cat", allow) == "prompt"
     assert classify_command("sudo pytest", allow) == "deny"
     assert classify_command("su root", allow) == "deny"
+
+
+def test_approve_tty_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeTty(io.StringIO):
+        def __init__(self, reply: str) -> None:
+            super().__init__(reply)
+            self.written = ""
+
+        def write(self, s: str) -> int:
+            self.written += s
+            return len(s)
+
+    real_open = builtins.open
+
+    def fake_yes(file: object, *a: object, **kw: object) -> object:
+        return _FakeTty("y\n") if file == "/dev/tty" else real_open(file, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "open", fake_yes)
+    assert approve("Run?") is True
+
+    def fake_default(file: object, *a: object, **kw: object) -> object:
+        return _FakeTty("\n") if file == "/dev/tty" else real_open(file, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "open", fake_default)
+    assert approve("Run?") is False
+
+    def fake_no_tty(file: object, *a: object, **kw: object) -> object:
+        if file == "/dev/tty":
+            raise OSError("no tty")
+        return real_open(file, *a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "open", fake_no_tty)
+    assert approve("Run?") is False
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert approve("Run?") is False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,3 +116,16 @@ def classify_command(
         if len(tokens) >= len(prefix) and tokens[: len(prefix)] == prefix:
             return "allow"
     return "prompt"
+
+
+def approve(question: str) -> bool:
+    """Prompt the controlling tty for [y/N] approval; fail closed if unavailable."""
+    if sys.platform == "win32":
+        return False
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8", errors="replace") as tty:
+            tty.write(f"{question} [y/N] ")
+            tty.flush()
+            return tty.readline().strip().lower() in {"y", "yes"}
+    except OSError:
+        return False
