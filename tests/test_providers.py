@@ -112,6 +112,67 @@ def test_usage_normalization_and_native_tool_calls() -> None:
         assert r2.tool_calls == []
 
 
+def test_multiple_tool_calls_unknown_tools_and_invalid_tool_call_args() -> None:
+    multi = {
+        "model": "qwen",
+        "choices": [
+            {
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                        },
+                        {
+                            "id": "tc2",
+                            "type": "function",
+                            "function": {"name": "totally_unknown_tool", "arguments": '{"x": 1}'},
+                        },
+                    ],
+                }
+            }
+        ],
+    }
+    bad_json_args = {
+        "model": "qwen",
+        "choices": [
+            {
+                "message": {
+                    "content": "",
+                    "tool_calls": [{"id": "tc1", "function": {"name": "run", "arguments": "{bad"}}],
+                }
+            }
+        ],
+    }
+    non_obj_args = {
+        "model": "qwen",
+        "choices": [
+            {
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "tc1", "function": {"name": "run", "arguments": "[1, 2]"}}
+                    ],
+                }
+            }
+        ],
+    }
+    with FakeServer([multi, bad_json_args, non_obj_args]) as srv:
+        client = ChatClient(_local(srv.url), backoff=0.001)
+        res = client.complete([{"role": "user", "content": "multi"}])
+        assert [(tc.id, tc.name, tc.arguments) for tc in res.tool_calls] == [
+            ("tc1", "read_file", {"path": "a.py"}),
+            ("tc2", "totally_unknown_tool", {"x": 1}),
+        ]
+
+        for _ in range(2):
+            with pytest.raises(ProviderError) as exc_info:
+                client.complete([{"role": "user", "content": "bad"}])
+            assert exc_info.value.kind == "bad_response"
+
+
 def test_text_tool_call_fallback_and_ambiguity() -> None:
     def _msg(content: str) -> dict:
         return {"model": "qwen", "choices": [{"message": {"content": content}}]}
@@ -172,3 +233,16 @@ def test_ladder_ordering_privacy_tags_and_cost() -> None:
     assert ladder.cost(p_noprice, c_with) is None
     assert ladder.cost(p_cloud, c_none) is None
     assert ladder.cost(p_cloud, c_with) == pytest.approx((1000 * 2.5 + 500 * 10.0) / 1_000_000.0)
+
+    # Ladder never exceeds 2 rungs: Config rejects >2, and Ladder slices [:2] defensively.
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Config(providers=[p_local, p_cloud, p_noprice], ladder=["local", "openai", "other"])
+    cfg3 = Config.model_construct(
+        providers=[p_local, p_cloud, p_noprice], ladder=["local", "openai", "other"]
+    )
+    ladder3 = Ladder(cfg3)
+    assert ladder3.current() == p_local
+    assert ladder3.next() == p_cloud
+    assert ladder3.next() is None
