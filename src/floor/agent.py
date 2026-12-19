@@ -91,6 +91,12 @@ def run_task(
         if (nxt := ladder.next()) is None:
             end("FAIL", v.reason, v.tests_status, 2)
             return v
+        if Ladder.leaves_local(prov, nxt):
+            ok = approve(f"Escalate to {nxt.name} ({nxt.model})? [{Ladder.privacy_tag(nxt)}]")
+            db.append(conn, task_id, "approval", {"kind": "escalate", "from": prov.name, "to": nxt.name, "approved": ok})  # noqa: E501
+            if not ok:
+                end("FAIL", "ESCALATION_DECLINED", v.tests_status, 2)
+                return v
         db.append(conn, task_id, "escalate", {"from": prov.name, "to": nxt.name, "model": nxt.model})  # noqa: E501
         _, v = _run_attempt(ctx, nxt, _focused(ctx, text, chk), check, before, allow_test_edits, 3)
         end("PASS" if v.passed else "FAIL", v.reason, v.tests_status, 3)

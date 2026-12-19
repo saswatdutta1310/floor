@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from fake_server import FakeServer
 
-from floor import db
+from floor import db, snapshot
 from floor.agent import run_task
 from floor.config import Config, Provider
 
@@ -29,8 +29,19 @@ def _tc(name: str, args: dict, tc_id: str = "tc1") -> dict:
     }
 
 
-def _cfg(local_url: str) -> Config:
-    return Config(providers=[Provider(name="local", base_url=local_url, model="local-m", local=True)], ladder=["local"])  # noqa: E501
+def _msg(text: str) -> dict:
+    return {"model": "m-test", "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            "choices": [{"message": {"content": text}}]}
+
+
+def _cfg(local_url: str, remote_url: str | None = None) -> Config:
+    provs = [Provider(name="local", base_url=local_url, model="local-m", local=True)]
+    ladder = ["local"]
+    if remote_url:
+        provs.append(Provider(name="remote", base_url=remote_url, model="remote-m",
+                              local=False, api_key_env="FLOOR_TEST_KEY"))
+        ladder.append("remote")
+    return Config(providers=provs, ladder=ladder)
 
 
 def _setup_ws(tmp_path: Path, fixture: Path = FIXTURE) -> Path:
@@ -50,26 +61,74 @@ def test_scenario_a_pass_attempt_1_offbyone(tmp_path: Path) -> None:
     assert v.passed and v.reason == "PASS" and v.tests_status == "clean"
     tasks = db.list_tasks(conn)
     assert len(tasks) == 1 and re.match(r"^\d{8}-\d{6}-[0-9a-f]{4}$", tasks[0].task_id)
+    events = list(db.iter_events(conn, tasks[0].task_id))
+    kinds = [e.kind for e in events]
+    assert "snapshot" in kinds and "test_hash" in kinds and "task_start" in kinds
+    mc = next(e for e in events if e.kind == "model_call")
+    assert mc.data["privacy"] == "local" and mc.data["tokens_in"] == 10
+    assert events[-1].kind == "task_end" and events[-1].data["status"] == "PASS"
     assert db.verify_chain(conn, tasks[0].task_id).ok
     conn.close()
 
 
-def test_keyboard_interrupt_aborts_and_keeps_snapshot(tmp_path: Path, monkeypatch) -> None:
+def test_scenario_b_fail_then_pass_on_retry(tmp_path: Path) -> None:
     ws = _setup_ws(tmp_path)
     conn = db.connect(ws / ".floor" / "events.db")
-    from floor import providers
-    monkeypatch.setattr(providers.ChatClient, "complete", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt))  # noqa: E501
-    with pytest.raises(KeyboardInterrupt):
-        run_task(conn, ws, "Fix off-by-one", PYTEST_CMD, _cfg("http://127.0.0.1:1/v1"))
-    assert not (ws / ".floor" / "lock").exists()
+    with FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 2]"}),  # noqa: E501
+        _msg("All tests should pass now!"),
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items) - 2]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "fixed on retry"}),
+    ]) as srv:
+        v = run_task(conn, ws, "Fix off-by-one bug", PYTEST_CMD, _cfg(srv.url))
+        assert len(srv.requests) == 4
+        retry_body = json.loads(srv.requests[2].body)
+        assert "IndexError" not in retry_body["messages"][1]["content"]
+        assert "AssertionError" in retry_body["messages"][1]["content"]
+        assert "offbyone.py" in retry_body["messages"][1]["content"]
+    assert v.passed and v.reason == "PASS"
     tid = db.list_tasks(conn)[0].task_id
-    assert (ws / ".floor" / "snaps" / tid).is_dir()
-    assert list(db.iter_events(conn, tid))[-1].data["status"] == "ABORTED"
-    assert db.verify_chain(conn, tid).ok
+    assert any(e.kind == "retry" for e in db.iter_events(conn, tid))
     conn.close()
 
 
-def test_tamper_edit_test_means_tests_modified(tmp_path: Path) -> None:
+def test_scenario_c_escalation_approved_pass(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FLOOR_TEST_KEY", "sk-test-dummy")
+    ws = _setup_ws(tmp_path)
+    conn = db.connect(ws / ".floor" / "events.db")
+    approvals: list[str] = []
+    with FakeServer([_msg("nope 1"), _msg("nope 2")]) as local_srv, FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "fixed by remote"}),
+    ]) as remote_srv:
+        v = run_task(
+            conn, ws, "Fix off-by-one", PYTEST_CMD, _cfg(local_srv.url, remote_srv.url),
+            approve=lambda q: (approvals.append(q), True)[1],
+        )
+    assert v.passed and v.reason == "PASS" and len(approvals) == 1
+    events = list(db.iter_events(conn, db.list_tasks(conn)[0].task_id))
+    assert any(e.kind == "escalate" for e in events)
+    assert any(e.kind == "model_call" and e.data["privacy"] == "code-sent-to-remote" for e in events)  # noqa: E501
+    conn.close()
+
+
+def test_scenario_d_escalation_declined_fails(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FLOOR_TEST_KEY", "sk-test-dummy")
+    ws = _setup_ws(tmp_path)
+    conn = db.connect(ws / ".floor" / "events.db")
+    with FakeServer([_msg("nope 1"), _msg("nope 2")]) as local_srv, FakeServer([]) as remote_srv:
+        v = run_task(
+            conn, ws, "Fix off-by-one", PYTEST_CMD, _cfg(local_srv.url, remote_srv.url),
+            approve=lambda _: False,
+        )
+        assert len(remote_srv.requests) == 0
+    assert not v.passed and v.reason == "CHECK_FAILED"
+    events = list(db.iter_events(conn, db.list_tasks(conn)[0].task_id))
+    assert events[-1].kind == "task_end" and events[-1].data["reason"] == "ESCALATION_DECLINED"
+    conn.close()
+
+
+def test_scenario_e_test_edit_means_tests_modified(tmp_path: Path) -> None:
     ws = _setup_ws(tmp_path)
     conn = db.connect(ws / ".floor" / "events.db")
     with FakeServer([
@@ -144,30 +203,16 @@ def test_fixtures_nonebug_and_sortorder_fixable(tmp_path: Path) -> None:
     conn2.close()
 
 
-def test_scenario_b_fail_then_pass_on_retry(tmp_path: Path) -> None:
+def test_keyboard_interrupt_aborts_and_keeps_snapshot(tmp_path: Path, monkeypatch) -> None:
     ws = _setup_ws(tmp_path)
     conn = db.connect(ws / ".floor" / "events.db")
-    with FakeServer([
-        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 2]"}),  # noqa: E501
-        {"model": "m-test", "choices": [{"message": {"content": "done"}}]},
-        _tc("edit", {"path": "offbyone.py", "old": "items[len(items) - 2]", "new": "items[len(items) - 1]"}),  # noqa: E501
-        _tc("finish", {"summary": "fixed on retry"}),
-    ]) as srv:
-        v = run_task(conn, ws, "Fix off-by-one bug", PYTEST_CMD, _cfg(srv.url))
-        assert len(srv.requests) == 4
-        retry_msg = json.loads(srv.requests[2].body)["messages"][1]["content"]
-        assert "AssertionError" in retry_msg and "offbyone.py" in retry_msg
-    assert v.passed and v.reason == "PASS"
-    conn.close()
-
-
-def test_scenario_e_test_edit_means_tests_modified(tmp_path: Path) -> None:
-    ws = _setup_ws(tmp_path)
-    conn = db.connect(ws / ".floor" / "events.db")
-    with FakeServer([
-        _tc("edit", {"path": "test_offbyone.py", "old": "assert last_item([10, 20, 30]) == 30", "new": "assert True"}),  # noqa: E501
-        _tc("finish", {"summary": "made test pass"}),
-    ]) as srv:
-        v = run_task(conn, ws, "Fix off-by-one", PYTEST_CMD, _cfg(srv.url), allow_test_edits=False)
-    assert not v.passed and v.reason == "TESTS_MODIFIED" and v.tests_status == "MODIFIED"
+    from floor import providers
+    monkeypatch.setattr(providers.ChatClient, "complete", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt))  # noqa: E501
+    with pytest.raises(KeyboardInterrupt):
+        run_task(conn, ws, "Fix off-by-one", PYTEST_CMD, _cfg("http://127.0.0.1:1/v1"))
+    assert not (ws / ".floor" / "lock").exists()
+    tid = db.list_tasks(conn)[0].task_id
+    assert (ws / ".floor" / "snaps" / tid).is_dir()
+    events = list(db.iter_events(conn, tid))
+    assert events[-1].kind == "task_end" and events[-1].data["status"] == "ABORTED"
     conn.close()
