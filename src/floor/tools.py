@@ -7,6 +7,7 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +18,16 @@ from floor.config import Config
 from floor.verify import _ENV_KEEP, _is_test_path
 
 _EXCLUDES = frozenset({".git", ".floor", "node_modules", ".venv", "__pycache__"})
+_SEARCH_TIMEOUT_S = 2.0
+_SEARCH_WORKER = (
+    "import json,re,sys;from pathlib import Path;"
+    "rx=re.compile(sys.argv[1]);n=0\n"
+    "for rel,fp in json.loads(sys.stdin.read()):\n"
+    " for ln,line in enumerate(Path(fp).read_bytes().decode('utf-8',errors='replace').splitlines(),1):\n"  # noqa: E501
+    "  if rx.search(line):\n"
+    "   print(json.dumps([rel,ln,line]));n+=1\n"
+    "   if n>=50:sys.exit(0)\n"
+)
 FINISH = object()
 _S, _I = {"type": "string"}, {"type": "integer"}
 _SPEC = (
@@ -55,13 +66,16 @@ def _read(ctx: ToolContext, path: str, start: int = 1, end: int | None = None) -
     target, _ = _safe_path(ctx, path)
     if not target.is_file():
         return _err(f"file not found: {path}")
+    with target.open("rb") as fh:
+        if b"\x00" in fh.read(8192):
+            return _err(f"binary file: {path}")
     s = max(1, int(start)) - 1
     e = min(s + 400, int(end) if end is not None else s + 400)
     text = "\n".join(target.read_text(encoding="utf-8", errors="replace").splitlines()[s:e])
     return policy.redact(text.encode("utf-8")[:20480].decode("utf-8", errors="ignore"))
 def _search(ctx: ToolContext, pattern: str, path: str = ".") -> str:
     try:
-        rx = re.compile(pattern)
+        re.compile(pattern)
     except re.error as exc:
         return _err(f"invalid regex: {exc}")
     target, _ = _safe_path(ctx, path)
@@ -69,16 +83,26 @@ def _search(ctx: ToolContext, pattern: str, path: str = ".") -> str:
     for cur, dirs, names in (os.walk(target, followlinks=False) if target.is_dir() else ()):
         dirs[:] = sorted(d for d in dirs if d not in _EXCLUDES and policy.denied(d) is None)
         files.extend(Path(cur) / n for n in sorted(names))
-    matches: list[str] = []
+    items: list[list[str]] = []
     for fp in files:
-        if fp.is_symlink() or policy.denied(fp.relative_to(ctx.root)) is not None or b"\x00" in (raw := fp.read_bytes())[:8192]:  # noqa: E501
+        if fp.is_symlink() or policy.denied(fp.relative_to(ctx.root)) is not None or b"\x00" in fp.read_bytes()[:8192]:  # noqa: E501
             continue
-        rel = fp.relative_to(ctx.root).as_posix()
-        for ln, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
-            if rx.search(line):
-                matches.append(f"{rel}:{ln}:{policy.redact(line)}")
-                if len(matches) >= 50:
-                    return "\n".join(matches)
+        items.append([fp.relative_to(ctx.root).as_posix(), str(fp)])
+    if not items:
+        return ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _SEARCH_WORKER, pattern],
+            input=json.dumps(items), capture_output=True, text=True,
+            timeout=_SEARCH_TIMEOUT_S, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _err("search timed out")
+    matches = [
+        f"{rel}:{ln}:{policy.redact(line)}"
+        for row in proc.stdout.splitlines()
+        for rel, ln, line in [json.loads(row)]
+    ]
     return "\n".join(matches)
 def _edit(ctx: ToolContext, path: str, old: str, new: str) -> str:
     target, rel = _safe_path(ctx, path)
@@ -90,19 +114,29 @@ def _edit(ctx: ToolContext, path: str, old: str, new: str) -> str:
             return _err("old='' is only allowed to create a new file")
         updated, added, removed = new, len(new.splitlines()), 0
     else:
+        if old == new:
+            return _err("old and new are identical")
         if not target.is_file():
             return _err(f"file not found: {path}")
-        content, locs, pos = target.read_text(encoding="utf-8"), [], 0
-        while (idx := content.find(old, pos)) != -1:
-            locs.append(content.count("\n", 0, idx) + 1); pos = idx + max(1, len(old))  # noqa: E702
+        content = target.read_bytes().decode("utf-8")
+        if old not in content and "\r\n" in content and "\r\n" not in old:
+            old_eff = old.replace("\n", "\r\n")
+            new_eff = new.replace("\n", "\r\n") if "\r\n" not in new else new
+        else:
+            old_eff, new_eff = old, new
+        locs, pos = [], 0
+        while (idx := content.find(old_eff, pos)) != -1:
+            locs.append(content.count("\n", 0, idx) + 1); pos = idx + max(1, len(old_eff))  # noqa: E702
         if not locs or len(locs) > 1:
             return _err("no_match") if not locs else _err("ambiguous", lines=locs)
-        updated, added, removed = content.replace(old, new, 1), len(new.splitlines()), len(old.splitlines())  # noqa: E501
+        updated = content.replace(old_eff, new_eff, 1)
+        added, removed = len(new_eff.splitlines()), len(old_eff.splitlines())
     if ctx.tracker.record(rel_p, added, removed) == "pause":
         _approve(ctx, "blast_radius", {"path": rel_p}, f"Allow edit to {rel_p}?")
     if rel_p not in ctx.originals:
         ctx.originals[rel_p] = db.put_blob(ctx.conn, target.read_bytes()) if target.is_file() else None  # noqa: E501
-    target.parent.mkdir(parents=True, exist_ok=True); target.write_text(updated, encoding="utf-8")  # noqa: E702
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(updated.encode("utf-8"))
     if rel_p in ctx.test_surface or _is_test_path(rel) or rel_p == "pyproject.toml":
         db.append(ctx.conn, ctx.task_id, "tamper", {"path": rel_p})
     return json.dumps({"ok": True, "path": rel_p})

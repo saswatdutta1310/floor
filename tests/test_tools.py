@@ -115,3 +115,49 @@ def test_run_policy_env_cap_redaction_and_finish(tmp_path: Path, monkeypatch) ->
     assert any(e.kind == "finish_request" for e in db.iter_events(ctx.conn, "t1"))
     ctx.conn.close()
     ctx_no.conn.close()
+
+
+def test_hostile_tool_arguments(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    for tool, args in (
+        ("read", {"path": "../../etc/passwd"}),
+        ("search", {"pattern": "root", "path": "../.."}),
+        ("edit", {"path": "../../pwn.py", "old": "", "new": "x"}),
+    ):
+        res = json.loads(dispatch(ctx, tool, args))
+        assert "policy_block" in res["error"]
+
+    (tmp_path / "existing.txt").write_text("hello\n", encoding="utf-8")
+    assert "only allowed" in json.loads(
+        dispatch(ctx, "edit", {"path": "existing.txt", "old": "", "new": "x"})
+    )["error"]
+    assert "identical" in json.loads(
+        dispatch(ctx, "edit", {"path": "existing.txt", "old": "hello", "new": "hello"})
+    )["error"]
+
+    crlf = tmp_path / "crlf.py"
+    crlf.write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
+    assert "a = 1\nb = 2" in dispatch(ctx, "read", {"path": "crlf.py"})
+    assert json.loads(
+        dispatch(ctx, "edit", {"path": "crlf.py", "old": "a = 1\nb = 2", "new": "a = 10\nb = 20"})
+    )["ok"]
+    assert crlf.read_bytes() == b"a = 10\r\nb = 20\r\nc = 3\r\n"
+
+    (tmp_path / "blob.bin").write_bytes(b"\x00\xff\xfe\x01binary")
+    assert "binary file" in json.loads(dispatch(ctx, "read", {"path": "blob.bin"}))["error"]
+
+    (tmp_path / "huge_lines.txt").write_text("\n".join(f"L{i}" for i in range(600)), encoding="utf-8")  # noqa: E501
+    assert len(dispatch(ctx, "read", {"path": "huge_lines.txt", "start": 1, "end": 600}).splitlines()) == 400  # noqa: E501
+    (tmp_path / "huge_bytes.txt").write_text("y" * 50000, encoding="utf-8")
+    assert len(dispatch(ctx, "read", {"path": "huge_bytes.txt"}).encode("utf-8")) <= 20480
+
+    assert "invalid regex" in json.loads(dispatch(ctx, "search", {"pattern": "["}))["error"]
+    ctx.conn.close()
+
+
+def test_catastrophic_regex_does_not_hang(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    (tmp_path / "evil.txt").write_text("a" * 35 + "!\n", encoding="utf-8")
+    res = json.loads(dispatch(ctx, "search", {"pattern": "(a+)+b"}))
+    assert "timed out" in res["error"]
+    ctx.conn.close()
