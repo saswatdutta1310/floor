@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from floor.db import connect
+from floor.db import append, connect, iter_events, verify_chain
 
 
 def test_connect_creates_schema_and_blocks_mutations(tmp_path: Path) -> None:
@@ -84,4 +85,105 @@ def test_verify_chain_iter_list_and_blobs(tmp_path: Path) -> None:
     conn.execute("UPDATE events SET data='{\"b\":99}' WHERE task_id='t1' AND seq=1")
     bad = verify_chain(conn, "t1")
     assert not bad.ok and bad.bad_seq == 1 and bad.reason == "hash mismatch"
+    conn.close()
+
+
+def _append_worker(db_path: str, task_id: str, worker_id: int, count: int) -> None:
+    conn = connect(db_path)
+    try:
+        for i in range(count):
+            append(conn, task_id, "tool_call", {"worker": worker_id, "i": i}, ts_ms=1000 + i)
+    finally:
+        conn.close()
+
+
+def test_thousand_event_chain_verifies(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "ledger.db")
+    last = None
+    for i in range(1000):
+        last = append(conn, "t1k", "tool_call", {"step": i}, ts_ms=10_000 + i)
+    res = verify_chain(conn, "t1k")
+    assert res.ok
+    assert res.count == 1000
+    assert last is not None and res.head == last.hash
+    conn.close()
+
+
+def test_concurrent_appends_same_task_yield_contiguous_chain(tmp_path: Path) -> None:
+    db_path = tmp_path / "concurrent.db"
+    connect(db_path).close()
+
+    per_worker = 100
+    args1 = (str(db_path), "shared", 1, per_worker)
+    args2 = (str(db_path), "shared", 2, per_worker)
+    p1 = multiprocessing.Process(target=_append_worker, args=args1)
+    p2 = multiprocessing.Process(target=_append_worker, args=args2)
+    p1.start()
+    p2.start()
+    p1.join(timeout=30)
+    p2.join(timeout=30)
+    assert p1.exitcode == 0
+    assert p2.exitcode == 0
+
+    conn = connect(db_path)
+    res = verify_chain(conn, "shared")
+    assert res.ok
+    assert res.count == per_worker * 2
+    seqs = [e.seq for e in iter_events(conn, "shared")]
+    assert seqs == list(range(per_worker * 2))
+    conn.close()
+
+
+def _make_chain(db_path: Path, n: int = 5) -> tuple[sqlite3.Connection, list[str]]:
+    conn = connect(db_path)
+    hashes = [append(conn, "t1", "tool_call", {"i": i}, ts_ms=100 + i).hash for i in range(n)]
+    conn.execute("DROP TRIGGER events_no_update")
+    conn.execute("DROP TRIGGER events_no_delete")
+    return conn, hashes
+
+
+def test_tampering_detection_with_triggers_dropped(tmp_path: Path) -> None:
+    # 1. Edit data at seq 2 -> bad_seq=2
+    c1, _ = _make_chain(tmp_path / "edit.db")
+    c1.execute("UPDATE events SET data = '{\"i\":999}' WHERE task_id = 't1' AND seq = 2")
+    r1 = verify_chain(c1, "t1")
+    assert not r1.ok and r1.bad_seq == 2 and r1.reason == "hash mismatch"
+    c1.close()
+
+    # 2. Swap two seq values (seq 1 and seq 3) -> bad_seq=1 (prev mismatch)
+    c2, _ = _make_chain(tmp_path / "swap.db")
+    c2.execute("UPDATE events SET seq = 99 WHERE task_id = 't1' AND seq = 1")
+    c2.execute("UPDATE events SET seq = 1 WHERE task_id = 't1' AND seq = 3")
+    c2.execute("UPDATE events SET seq = 3 WHERE task_id = 't1' AND seq = 99")
+    r2 = verify_chain(c2, "t1")
+    assert not r2.ok and r2.bad_seq == 1 and r2.reason == "prev mismatch"
+    c2.close()
+
+    # 3. Delete a middle row (seq 2) -> bad_seq=3 (expected seq 2, got 3)
+    c3, _ = _make_chain(tmp_path / "delete_mid.db")
+    c3.execute("DELETE FROM events WHERE task_id = 't1' AND seq = 2")
+    r3 = verify_chain(c3, "t1")
+    assert not r3.ok and r3.bad_seq == 3 and "expected seq 2, got 3" in (r3.reason or "")
+    c3.close()
+
+    # 4. Forge a hash at seq 3 -> bad_seq=3
+    c4, _ = _make_chain(tmp_path / "forge.db")
+    c4.execute("UPDATE events SET hash = ? WHERE task_id = 't1' AND seq = 3", ("f" * 64,))
+    r4 = verify_chain(c4, "t1")
+    assert not r4.ok and r4.bad_seq == 3 and r4.reason == "hash mismatch"
+    c4.close()
+
+
+def test_deleting_last_event_leaves_valid_shorter_chain(tmp_path: Path) -> None:
+    conn, hashes = _make_chain(tmp_path / "truncate.db", n=5)
+    before = verify_chain(conn, "t1")
+    assert before.ok and before.head == hashes[-1]
+
+    # Known limitation: tail truncation without an external head anchor remains a valid chain.
+    conn.execute("DELETE FROM events WHERE task_id = 't1' AND seq = 4")
+    after = verify_chain(conn, "t1")
+    assert after.ok
+    assert after.count == 4
+    assert after.head == hashes[-2]
+    assert after.head != before.head
     conn.close()
