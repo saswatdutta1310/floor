@@ -165,6 +165,18 @@ def test_denied_subpath_env_example_and_id_rsa_pub() -> None:
     assert denied("id_rsa.pub") is not None
 
 
+def test_denied_normalizes_case_trailing_dots_spaces_and_unicode() -> None:
+    assert denied(".ENV") is not None
+    assert denied(".Env.Local") is not None
+    assert denied(".env ") is not None
+    assert denied(".env.") is not None
+    assert denied("secret.key.") is not None
+    assert denied("cert.PEM ") is not None
+    assert denied("\uff0eenv") is not None
+    assert denied(".AWS/credentials") is not None
+    assert denied(".env.EXAMPLE") is None
+
+
 def test_scan_text_false_positives_and_known_limitations() -> None:
     normal_code = (
         'url = "https://api.example.com/v1/sk-short"\n'

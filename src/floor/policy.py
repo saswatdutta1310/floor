@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 import sys
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,20 +44,25 @@ class Finding:
     end: int
 
 
+def _norm_segment(segment: str) -> str:
+    return unicodedata.normalize("NFKC", segment).rstrip(". ").lower()
+
+
 def denied(path: Path | str) -> str | None:
     """Return a denial reason if path is a protected secret path, else None."""
     p = Path(path)
-    name = p.name
-    if any(part in {".aws", ".ssh"} for part in p.parts):
+    parts = [_norm_segment(part) for part in p.parts]
+    name = _norm_segment(p.name)
+    if any(part in {".aws", ".ssh"} for part in parts):
         return f"denied secret directory: {path}"
     if (
         name == ".netrc"
         or name.endswith((".pem", ".key"))
         or name.startswith(("id_rsa", "id_ed25519"))
     ):
-        return f"denied secret file: {name}"
+        return f"denied secret file: {p.name}"
     if (name == ".env" or name.startswith(".env.")) and name not in _ALLOW_ENV:
-        return f"denied env file: {name}"
+        return f"denied env file: {p.name}"
     return None
 
 
