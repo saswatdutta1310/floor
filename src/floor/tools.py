@@ -99,6 +99,8 @@ def _edit(ctx: ToolContext, path: str, old: str, new: str) -> str:
         updated, added, removed = content.replace(old, new, 1), len(new.splitlines()), len(old.splitlines())  # noqa: E501
     if ctx.tracker.record(rel_p, added, removed) == "pause":
         _approve(ctx, "blast_radius", {"path": rel_p}, f"Allow edit to {rel_p}?")
+    if rel_p not in ctx.originals:
+        ctx.originals[rel_p] = db.put_blob(ctx.conn, target.read_bytes()) if target.is_file() else None  # noqa: E501
     target.parent.mkdir(parents=True, exist_ok=True); target.write_text(updated, encoding="utf-8")  # noqa: E702
     if rel_p in ctx.test_surface or _is_test_path(rel) or rel_p == "pyproject.toml":
         db.append(ctx.conn, ctx.task_id, "tamper", {"path": rel_p})

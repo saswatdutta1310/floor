@@ -57,6 +57,10 @@ def test_edit_exact_ambiguous_create_and_tamper(tmp_path: Path) -> None:
     assert json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "missing", "new": "z"}))["error"] == "no_match"  # noqa: E501
     assert "only allowed" in json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "", "new": "a"}))["error"]  # noqa: E501
     assert json.loads(dispatch(ctx, "edit", {"path": "new.py", "old": "", "new": "a = 1\n"}))["ok"]
+    assert ctx.originals["new.py"] is None
+    assert json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "y = 2", "new": "y = 3"}))["ok"]  # noqa: E501
+    assert json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "y = 3", "new": "y = 4"}))["ok"]  # noqa: E501
+    assert db.get_blob(ctx.conn, ctx.originals["dup.py"]) == b"x = 1\ny = 2\nx = 1\n"
     assert "policy_block" in json.loads(dispatch(ctx, "edit", {"path": "dup.py", "old": "y = 2", "new": "AKIAIOSFODNN7EXAMPLE"}))["error"]  # noqa: E501
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_x.py").write_text("assert False\n", encoding="utf-8")
