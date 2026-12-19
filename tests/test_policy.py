@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from floor.policy import PolicyError, canonical_path
+from floor.policy import PolicyError, canonical_path, denied, redact, scan_text
 
 
 def test_canonical_path_allows_inside_and_rejects_escapes(tmp_path: Path) -> None:
@@ -25,3 +25,34 @@ def test_canonical_path_allows_inside_and_rejects_escapes(tmp_path: Path) -> Non
     link.symlink_to(outside)
     with pytest.raises(PolicyError, match="escapes root"):
         canonical_path(root, "escape_link")
+
+
+def test_denied_secret_paths() -> None:
+    assert denied(".env") is not None
+    assert denied(".env.local") is not None
+    assert denied(".env.example") is None
+    assert denied(".env.sample") is None
+    assert denied("certs/server.pem") is not None
+    assert denied("private.key") is not None
+    assert denied("id_rsa") is not None
+    assert denied("id_ed25519.pub") is not None
+    assert denied(".netrc") is not None
+    assert denied(".aws/credentials") is not None
+    assert denied(".ssh/config") is not None
+    assert denied("src/main.py") is None
+
+
+def test_scan_text_and_redact() -> None:
+    gh = "ghp_" + "a" * 36
+    sk = "sk-" + "b" * 20
+    aws = "AKIA" + "1234567890ABCDEF"
+    pem = "-----BEGIN RSA PRIVATE KEY-----"
+    text = f"aws={aws} gh={gh} sk={sk}\n{pem}"
+    findings = scan_text(text)
+    assert [f.kind for f in findings] == ["aws_key", "github_token", "api_key", "pem"]
+    out = redact(text)
+    assert "[REDACTED:aws_key]" in out
+    assert "[REDACTED:github_token]" in out
+    assert "[REDACTED:api_key]" in out
+    assert "[REDACTED:pem]" in out
+    assert aws not in out and gh not in out and sk not in out

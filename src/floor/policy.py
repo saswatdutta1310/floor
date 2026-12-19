@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -16,3 +18,56 @@ def canonical_path(root: Path | str, p: Path | str) -> Path:
     if not target.is_relative_to(root_resolved):
         raise PolicyError(f"path escapes root: {p}")
     return target
+
+
+_ALLOW_ENV = frozenset({".env.example", ".env.sample"})
+_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pem", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{36,}\b")),
+    ("api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+)
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Detected secret match in text."""
+
+    kind: str
+    match: str
+    start: int
+    end: int
+
+
+def denied(path: Path | str) -> str | None:
+    """Return a denial reason if path is a protected secret path, else None."""
+    p = Path(path)
+    name = p.name
+    if any(part in {".aws", ".ssh"} for part in p.parts):
+        return f"denied secret directory: {path}"
+    if (
+        name == ".netrc"
+        or name.endswith((".pem", ".key"))
+        or name.startswith(("id_rsa", "id_ed25519"))
+    ):
+        return f"denied secret file: {name}"
+    if (name == ".env" or name.startswith(".env.")) and name not in _ALLOW_ENV:
+        return f"denied env file: {name}"
+    return None
+
+
+def scan_text(text: str) -> list[Finding]:
+    """Scan text for secret patterns and return findings."""
+    findings = [
+        Finding(kind, m.group(0), m.start(), m.end())
+        for kind, rx in _PATTERNS
+        for m in rx.finditer(text)
+    ]
+    return sorted(findings, key=lambda f: f.start)
+
+
+def redact(text: str) -> str:
+    """Replace detected secret patterns with [REDACTED:<kind>]."""
+    for kind, rx in _PATTERNS:
+        text = rx.sub(f"[REDACTED:{kind}]", text)
+    return text
