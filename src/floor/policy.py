@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 
 class PolicyError(Exception):
@@ -71,3 +72,21 @@ def redact(text: str) -> str:
     for kind, rx in _PATTERNS:
         text = rx.sub(f"[REDACTED:{kind}]", text)
     return text
+
+
+@dataclass
+class BlastTracker:
+    """Track distinct touched files and cumulative changed lines."""
+
+    max_files: int
+    max_lines: int
+    files: set[str] = field(default_factory=set)
+    lines: int = 0
+
+    def record(self, path: Path | str, added: int, removed: int) -> Literal["allow", "pause"]:
+        """Record a file edit and return 'pause' if limits are exceeded."""
+        self.files.add(str(path))
+        self.lines += added + removed
+        if len(self.files) > self.max_files or self.lines > self.max_lines:
+            return "pause"
+        return "allow"

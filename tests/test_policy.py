@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from floor.policy import PolicyError, canonical_path, denied, redact, scan_text
+from floor.policy import BlastTracker, PolicyError, canonical_path, denied, redact, scan_text
 
 
 def test_canonical_path_allows_inside_and_rejects_escapes(tmp_path: Path) -> None:
@@ -56,3 +56,14 @@ def test_scan_text_and_redact() -> None:
     assert "[REDACTED:api_key]" in out
     assert "[REDACTED:pem]" in out
     assert aws not in out and gh not in out and sk not in out
+
+
+def test_blast_tracker_pauses_on_file_or_line_limit() -> None:
+    bt = BlastTracker(max_files=2, max_lines=10)
+    assert bt.record("a.py", 3, 2) == "allow"
+    assert bt.record("a.py", 2, 1) == "allow"
+    assert bt.record("b.py", 1, 1) == "allow"
+    assert bt.record("c.py", 0, 0) == "pause"
+
+    bt2 = BlastTracker(max_files=5, max_lines=10)
+    assert bt2.record("a.py", 6, 5) == "pause"
