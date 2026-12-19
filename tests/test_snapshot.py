@@ -160,3 +160,44 @@ def test_take_snapshot_and_idempotent_undo(tmp_path: Path) -> None:
     assert undo(conn, root, "t-undo") is None
     assert [e.kind for e in iter_events(conn, "t-undo")] == ["snapshot", "undo"]
     conn.close()
+
+
+def test_undo_fails_clearly_when_snapshot_dir_deleted(tmp_path: Path) -> None:
+    import shutil
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "file.txt").write_text("v1")
+    conn = connect(tmp_path / "events.db")
+
+    take_snapshot(conn, root, "t-missing")
+    shutil.rmtree(root / ".floor" / "snaps" / "t-missing")
+
+    with pytest.raises(SnapshotError, match="snapshot.*missing|not found"):
+        undo(conn, root, "t-missing")
+    assert [e.kind for e in iter_events(conn, "t-missing")] == ["snapshot"]
+    conn.close()
+
+
+def test_partial_restore_failure_leaves_clear_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.txt").write_text("aaa")
+    (root / "b.txt").write_text("bbb")
+    conn = connect(tmp_path / "events.db")
+
+    take_snapshot(conn, root, "t-partial")
+    (root / ".floor" / "snaps" / "t-partial" / "files" / "b.txt").unlink()
+    (root / "a.txt").write_text("modified-a")
+    (root / "b.txt").write_text("modified-b")
+
+    with pytest.raises(SnapshotError, match="partial restore failed.*b\\.txt"):
+        undo(conn, root, "t-partial")
+
+    # No undo event recorded when restore fails.
+    assert [e.kind for e in iter_events(conn, "t-partial")] == ["snapshot"]
+    # b.txt was not unlinked before reading its missing snapshot source.
+    assert (root / "b.txt").read_text() == "modified-b"
+    conn.close()

@@ -88,7 +88,13 @@ class CopyBackend:
     def restore(self, root: Path, snap_id: str) -> None:
         root_p = Path(root).resolve()
         snap_dir = root_p / ".floor" / "snaps" / snap_id
-        manifest = json.loads((snap_dir / "manifest.json").read_text())
+        manifest_path = snap_dir / "manifest.json"
+        if not manifest_path.is_file():
+            raise SnapshotError(f"snapshot {snap_id!r} missing or corrupt: {manifest_path}")
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SnapshotError(f"snapshot {snap_id!r} manifest unreadable: {exc}") from exc
         expected = {e["path"] for e in manifest}
         for rel, cur in _walk_files(root_p):
             if rel.as_posix() not in expected:
@@ -96,14 +102,21 @@ class CopyBackend:
         for entry in manifest:
             rel = Path(entry["path"])
             dst, src = root_p / rel, snap_dir / "files" / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.is_symlink() or dst.exists():
-                dst.unlink()
-            if "link" in entry:
-                os.symlink(entry["link"], dst)
-            else:
-                dst.write_bytes(src.read_bytes())
-                os.chmod(dst, int(entry["mode"]))
+            try:
+                if "link" in entry:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.is_symlink() or dst.exists():
+                        dst.unlink()
+                    os.symlink(entry["link"], dst)
+                else:
+                    data = src.read_bytes()
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.is_symlink() or dst.exists():
+                        dst.unlink()
+                    dst.write_bytes(data)
+                    os.chmod(dst, int(entry["mode"]))
+            except OSError as exc:
+                raise SnapshotError(f"partial restore failed at {rel}: {exc}") from exc
 
 
 class RewindBackend:
