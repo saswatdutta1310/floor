@@ -173,6 +173,31 @@ def test_multiple_tool_calls_unknown_tools_and_invalid_tool_call_args() -> None:
             assert exc_info.value.kind == "bad_response"
 
 
+def test_non_dict_message_fields_and_oversized_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    import floor.providers as prov_mod
+
+    malformed = [
+        {"choices": [{"message": None}]},
+        {"choices": [{"message": "oops"}]},
+        {"choices": [{"message": {"content": 123}}]},
+        {"choices": [{"message": {"content": "", "tool_calls": [{"function": "bad"}]}}]},
+    ]
+    with FakeServer(malformed) as srv:
+        client = ChatClient(_local(srv.url), backoff=0.001)
+        for _ in malformed:
+            with pytest.raises(ProviderError) as exc_info:
+                client.complete([{"role": "user", "content": "x"}])
+            assert exc_info.value.kind == "bad_response"
+
+    monkeypatch.setattr(prov_mod, "_MAX_RESPONSE_BYTES", 256)
+    big = {"model": "qwen", "choices": [{"message": {"content": "a" * 512}}]}
+    with FakeServer([big]) as srv:
+        client = ChatClient(_local(srv.url), backoff=0.001)
+        with pytest.raises(ProviderError) as exc_info:
+            client.complete([{"role": "user", "content": "big"}])
+        assert exc_info.value.kind == "bad_response"
+
+
 def test_text_tool_call_fallback_and_ambiguity() -> None:
     def _msg(content: str) -> dict:
         return {"model": "qwen", "choices": [{"message": {"content": content}}]}

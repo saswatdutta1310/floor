@@ -15,6 +15,7 @@ from floor.config import Config, Provider
 ErrorKind = Literal["timeout", "connect", "rate_limit", "server", "auth", "bad_response"]
 _RETRYABLE: frozenset[ErrorKind] = frozenset({"connect", "rate_limit", "server"})
 _STATUS_KIND: dict[int, ErrorKind] = {401: "auth", 403: "auth", 429: "rate_limit"}
+_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 
 class ProviderError(Exception):
@@ -76,12 +77,22 @@ class ChatClient:
             raise ProviderError(kind, f"http error ({code})", code)
         if code >= 400:
             raise ProviderError("bad_response", f"http error ({code})", code)
+        if len(resp.content) > _MAX_RESPONSE_BYTES:
+            raise ProviderError("bad_response", "response body exceeds limit", code)
         try:
             data = resp.json()
             msg = data["choices"][0]["message"]
+            if not isinstance(msg, dict):
+                raise TypeError("message must be object")
+            raw_content = msg.get("content")
+            if raw_content is None:
+                text = ""
+            elif isinstance(raw_content, str):
+                text = raw_content
+            else:
+                raise TypeError("content must be string or null")
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ProviderError("bad_response", "malformed completion response", code) from exc
-        text = msg.get("content") or ""
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         tin, tout = usage.get("prompt_tokens"), usage.get("completion_tokens")
         calls = _parse_tool_calls(msg.get("tool_calls") or [], code)
@@ -91,11 +102,15 @@ class ChatClient:
             text, calls, tin if type(tin) is int else None, tout if type(tout) is int else None,
             latency_ms, str(data.get("model") or self.provider.model),
         )
-def _parse_tool_calls(raw_calls: list[Any], code: int) -> list[ToolCall]:
+def _parse_tool_calls(raw_calls: Any, code: int) -> list[ToolCall]:
+    if not isinstance(raw_calls, list):
+        raise ProviderError("bad_response", "malformed tool call", code)
     calls: list[ToolCall] = []
     for idx, tc in enumerate(raw_calls):
         try:
             fn = tc["function"]
+            if not isinstance(fn, dict):
+                raise TypeError("function must be object")
             raw = fn.get("arguments", "{}")
             args = json.loads(raw) if isinstance(raw, str) else raw
             if not isinstance(args, dict):
