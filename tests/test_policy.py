@@ -225,6 +225,14 @@ def test_classify_command_edge_cases_and_quoting() -> None:
     assert classify_command("pytest 'unclosed", allow) == "prompt"
     assert classify_command("", allow) == "deny"
 
+    # Shell operators/subshells attached to args must still trigger prompt.
+    assert classify_command("pytest -q; rm -rf ~", allow) == "prompt"
+    assert classify_command("pytest -q&&rm -rf /", allow) == "prompt"
+    assert classify_command("pytest $(whoami)", allow) == "prompt"
+    assert classify_command('pytest "$(whoami)"', allow) == "prompt"
+    assert classify_command("pytest `id`", allow) == "prompt"
+    assert classify_command("pytest\nrm -rf ~", allow) == "prompt"
+
 
 def test_approve_edge_cases_and_no_env_or_stdin_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeTty(io.StringIO):
@@ -253,6 +261,16 @@ def test_approve_edge_cases_and_no_env_or_stdin_bypass(monkeypatch: pytest.Monke
     _with_tty("   \n")  # empty answer
     assert approve("Proceed?") is False
     _with_tty("n\n")
+    assert approve("Proceed?") is False
+
+    # Closed tty fails closed instead of raising ValueError.
+    closed_tty = io.StringIO("y\n")
+    closed_tty.close()
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda file, *a, **kw: closed_tty if file == "/dev/tty" else real_open(file, *a, **kw),  # type: ignore[arg-type]
+    )
     assert approve("Proceed?") is False
 
     # Model cannot approve via env vars or stdin when /dev/tty is unavailable.

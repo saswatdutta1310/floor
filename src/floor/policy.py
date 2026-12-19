@@ -101,21 +101,32 @@ class BlastTracker:
         return "allow"
 
 
-_META = frozenset({";", "&&", "||", "|", ">", "<"})
+_META = frozenset({";", "&&", "||", "|", ">", "<", "&", "(", ")"})
 _DENY_CMDS = frozenset({"sudo", "su"})
+
+
+def _split_shell(cmd: str) -> list[str]:
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    return list(lex)
 
 
 def classify_command(
     argv: str | Sequence[str], allow: Sequence[str]
 ) -> Literal["allow", "prompt", "deny"]:
     """Classify a command as allow, prompt, or deny using whole-token matching."""
+    is_str = isinstance(argv, str)
+    if is_str and ("\n" in argv or "\r" in argv):
+        return "prompt"
     try:
-        tokens = shlex.split(argv) if isinstance(argv, str) else list(argv)
+        tokens = _split_shell(argv) if is_str else list(argv)
     except ValueError:
         return "prompt"
     if not tokens or any(tok in _DENY_CMDS for tok in tokens):
         return "deny"
     if any(tok in _META for tok in tokens):
+        return "prompt"
+    if is_str and any("$(" in tok or "`" in tok for tok in tokens):
         return "prompt"
     for entry in allow:
         prefix = shlex.split(entry)
@@ -133,5 +144,5 @@ def approve(question: str) -> bool:
             tty.write(f"{question} [y/N] ")
             tty.flush()
             return tty.readline().strip().lower() in {"y", "yes"}
-    except OSError:
+    except (OSError, ValueError):
         return False
