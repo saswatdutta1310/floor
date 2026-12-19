@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -153,3 +155,69 @@ def test_verdict_enforces_tamper_guard_and_allow_override(tmp_path: Path) -> Non
 
     v_to = verdict(to_chk, clean, allow_test_edits=False)
     assert (v_to.passed, v_to.reason, v_to.tests_status) == (False, "TIMEOUT", "clean")
+
+
+def test_run_check_kills_grandchildren_handles_crlf_and_pytest_exit5(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    script = tmp_path / "spawn_grandchild.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"p = subprocess.Popen([{sys.executable!r}, '-c', 'import time; time.sleep(30)'])\n"
+        f"Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+        "time.sleep(30)\n"
+    )
+    res_to = run_check(tmp_path, f"{sys.executable} {script}", timeout=0.25)
+    assert res_to.timed_out is True
+    assert res_to.exit_code == 124
+    gc_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gc_pid, 0)
+            time.sleep(0.02)
+        except ProcessLookupError:
+            break
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid, 0)
+
+    crlf = run_check(
+        tmp_path,
+        f'{sys.executable} -c "import sys; sys.stdout.write(\'a\\r\\nb\\r\\nc\\r\\n\')"',
+        timeout=5,
+    )
+    assert crlf.exit_code == 0
+    assert crlf.tail.splitlines() == ["a", "b", "c"]
+
+    empty_pytest = run_check(tmp_path, f"{sys.executable} -m pytest -q", timeout=5)
+    assert empty_pytest.exit_code == 5
+    v5 = verdict(empty_pytest, TamperReport([], [], []))
+    assert (v5.passed, v5.reason, v5.tests_status) == (False, "CHECK_FAILED", "clean")
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.parametrize("tampered", [False, True])
+@pytest.mark.parametrize("allow_test_edits", [False, True])
+def test_verdict_all_combinations(
+    exit_code: int, timed_out: bool, tampered: bool, allow_test_edits: bool
+) -> None:
+    chk = CheckResult(exit_code, 10, "", timed_out)
+    tamper = TamperReport([], [], ["tests/test_a.py"]) if tampered else TamperReport([], [], [])
+    v = verdict(chk, tamper, allow_test_edits=allow_test_edits)
+
+    if tampered and not allow_test_edits:
+        assert (v.passed, v.reason, v.tests_status) == (False, "TESTS_MODIFIED", "MODIFIED")
+    else:
+        expected_status = "ALLOWED" if tampered else "clean"
+        if timed_out:
+            expected_reason = "TIMEOUT"
+        elif exit_code != 0:
+            expected_reason = "CHECK_FAILED"
+        else:
+            expected_reason = "PASS"
+        assert (v.passed, v.reason, v.tests_status) == (
+            expected_reason == "PASS",
+            expected_reason,
+            expected_status,
+        )
