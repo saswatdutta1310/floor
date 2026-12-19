@@ -63,6 +63,35 @@ def test_copy_backend_refuses_over_200mb(tmp_path: Path, monkeypatch: pytest.Mon
         CopyBackend().take(tmp_path, "task-big")
 
 
+def test_copy_backend_binary_empty_dirs_and_idempotent_restore(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    raw = bytes(range(256))
+    (root / "blob.bin").write_bytes(raw)
+    (root / "run.sh").write_bytes(b"#!/bin/sh\n")
+    os.chmod(root / "run.sh", 0o750)
+    (root / "empty_dir").mkdir()
+    (root / "sub").mkdir()
+    (root / "sub" / "rel_link").symlink_to("../blob.bin")
+
+    backend = CopyBackend()
+    snap_id = backend.take(root, "task-edge")
+
+    (root / "blob.bin").write_bytes(b"corrupted")
+    (root / "run.sh").unlink()
+    (root / "sub" / "rel_link").unlink()
+    (root / "extra.bin").write_bytes(b"\x00\xff")
+
+    backend.restore(root, snap_id)
+    backend.restore(root, snap_id)
+
+    assert (root / "blob.bin").read_bytes() == raw
+    assert ((root / "run.sh").stat().st_mode & 0o777) == 0o750
+    assert (root / "sub" / "rel_link").is_symlink()
+    assert os.readlink(root / "sub" / "rel_link") == "../blob.bin"
+    assert not (root / "extra.bin").exists()
+
+
 def test_rewind_backend_with_fake_script_and_select_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
