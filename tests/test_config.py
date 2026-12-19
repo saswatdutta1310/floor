@@ -82,3 +82,56 @@ def test_config_ladder_language_and_remote_key_validation(tmp_path: Path) -> Non
     )
     with pytest.raises(ConfigError, match="unknown ladder provider"):
         load_config(tmp_path, env={})
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        "sk-1234567890abcdef",
+        "OPENAI_API_KEY=sk-1234",
+        "lowercase_env",
+        "9STARTS_WITH_DIGIT",
+        "",
+    ],
+)
+def test_config_rejects_hostile_api_key_env(tmp_path: Path, bad_env: str) -> None:
+    (tmp_path / "floor.toml").write_text(
+        'ladder = ["p"]\n[[providers]]\nname = "p"\n'
+        f'base_url = "https://x"\nmodel = "m"\nlocal = false\napi_key_env = "{bad_env}"\n'
+    )
+    with pytest.raises(ConfigError, match="api_key_env"):
+        load_config(tmp_path, env={})
+
+
+def test_config_rejects_nested_unknown_keys(tmp_path: Path) -> None:
+    (tmp_path / "floor.toml").write_text(
+        'ladder = ["p"]\n'
+        '[policy]\nmax_files = 3\nbogus_policy = true\n'
+        '[language]\nexplain = "hi"\nbogus_lang = 1\n'
+        '[[providers]]\nname = "p"\nbase_url = "http://localhost:11434/v1"\nmodel = "m"\n'
+        "local = true\nbogus_provider = 2\n"
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(tmp_path, env={})
+    msg = str(exc_info.value)
+    assert "policy.bogus_policy:" in msg
+    assert "language.bogus_lang:" in msg
+    assert "providers.0.bogus_provider:" in msg
+
+
+def test_config_toml_syntax_error_includes_line_and_missing_floor_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    (tmp_path / "floor.toml").write_text('ladder = ["a"]\nbad = [1, 2\nname = "x"\n')
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(tmp_path, env={})
+    msg = str(exc_info.value)
+    assert "invalid TOML" in msg
+    assert "line 3" in msg or "line 2" in msg
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    missing_cfg = tmp_path / "does_not_exist.toml"
+    with pytest.raises(ConfigError, match="no config found|not found"):
+        load_config(empty_dir, env={"FLOOR_CONFIG": str(missing_cfg)})

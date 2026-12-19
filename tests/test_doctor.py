@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import shutil
+import socket
 import sys
 from pathlib import Path
 
@@ -106,3 +107,29 @@ def test_cli_verify_log_ok_and_tampered(tmp_path: Path) -> None:
     bad_res = runner.invoke(app, ["verify-log", "t1", "--db", str(db_path)])
     assert bad_res.exit_code == 1
     assert "bad seq=0" in bad_res.output
+
+
+def test_doctor_no_network_and_cli_never_leaks_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_remote_config(tmp_path)
+    sentinel = "SENTINEL_SECRET_DO_NOT_LEAK_42"
+    monkeypatch.setenv("FLOOR_TEST_KEY", sentinel)
+
+    def _deny_network(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("network access is forbidden in doctor")
+
+    monkeypatch.setattr(socket, "socket", _deny_network)
+    monkeypatch.setattr(socket, "create_connection", _deny_network)
+    monkeypatch.setattr(socket, "getaddrinfo", _deny_network)
+
+    checks = doctor(tmp_path)
+    for c in checks:
+        assert sentinel not in c.name
+        assert sentinel not in c.status
+        assert sentinel not in c.detail
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["doctor", "--root", str(tmp_path)])
+    assert sentinel not in res.output
+    assert "FLOOR_TEST_KEY" in res.output
