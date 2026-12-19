@@ -1,6 +1,7 @@
 """Task execution loop: snapshot, tool turns, verification, focused retry, and escalation."""
 from __future__ import annotations
 
+import difflib
 import json
 import secrets
 from collections.abc import Callable
@@ -13,6 +14,16 @@ from floor.config import Config, Provider
 from floor.providers import ChatClient, Ladder
 
 _SYS = "You are a focused coding agent. Use the provided tools to solve the task, then call finish."
+
+
+def _focused(ctx: tools.ToolContext, text: str, chk: verify.CheckResult) -> str:
+    chunks: list[str] = []
+    for rel_p, sha in sorted(ctx.originals.items()):
+        orig = db.get_blob(ctx.conn, sha).decode("utf-8", errors="replace") if sha else ""
+        cur_p = ctx.root / rel_p
+        cur = cur_p.read_text(encoding="utf-8", errors="replace") if cur_p.is_file() else ""
+        chunks.extend(difflib.unified_diff(orig.splitlines(True), cur.splitlines(True), f"a/{rel_p}", f"b/{rel_p}"))  # noqa: E501
+    return f"{text}\n\nCheck output (last 40 lines):\n{chk.tail}\n\nDiff:\n{''.join(chunks)}"
 
 
 def _run_attempt(
@@ -58,6 +69,8 @@ def run_task(
     """Run a task end-to-end with snapshot, tool loop, verification, retry, and escalation."""
     root_p = Path(root).resolve()
     task_id = f"{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+    def end(st: str, reason: str, tst: str, att: int) -> None:
+        db.append(conn, task_id, "task_end", {"status": st, "reason": reason, "tests_status": tst, "attempt": att})  # noqa: E501
     snapshot.acquire_lock(root_p)
     try:
         snapshot.take_snapshot(conn, root_p, task_id)
@@ -65,11 +78,22 @@ def run_task(
         db.append(conn, task_id, "test_hash", {"files": before})
         db.append(conn, task_id, "task_start", {"goal": text, "check": check, "allow_test_edits": allow_test_edits})  # noqa: E501
         ctx, ladder = tools.ToolContext(conn, task_id, root_p, cfg, approve, set(before)), Ladder(cfg)  # noqa: E501
-        _, v = _run_attempt(ctx, ladder.current(), text, check, before, allow_test_edits, 1)
-        db.append(conn, task_id, "task_end", {
-            "status": "PASS" if v.passed else "FAIL",
-            "reason": v.reason, "tests_status": v.tests_status, "attempt": 1,
-        })
+        prov = ladder.current()
+        chk, v = _run_attempt(ctx, prov, text, check, before, allow_test_edits, 1)
+        if v.passed or v.reason == "TESTS_MODIFIED":
+            end("PASS" if v.passed else "FAIL", v.reason, v.tests_status, 1)
+            return v
+        db.append(conn, task_id, "retry", {"attempt": 2, "model": prov.model, "reason": v.reason})
+        chk, v = _run_attempt(ctx, prov, _focused(ctx, text, chk), check, before, allow_test_edits, 2)  # noqa: E501
+        if v.passed or v.reason == "TESTS_MODIFIED":
+            end("PASS" if v.passed else "FAIL", v.reason, v.tests_status, 2)
+            return v
+        if (nxt := ladder.next()) is None:
+            end("FAIL", v.reason, v.tests_status, 2)
+            return v
+        db.append(conn, task_id, "escalate", {"from": prov.name, "to": nxt.name, "model": nxt.model})  # noqa: E501
+        _, v = _run_attempt(ctx, nxt, _focused(ctx, text, chk), check, before, allow_test_edits, 3)
+        end("PASS" if v.passed else "FAIL", v.reason, v.tests_status, 3)
         return v
     except KeyboardInterrupt:
         db.append(conn, task_id, "task_end", {"status": "ABORTED", "reason": "INTERRUPTED"})

@@ -142,3 +142,32 @@ def test_fixtures_nonebug_and_sortorder_fixable(tmp_path: Path) -> None:
         v2 = run_task(conn2, ws2, "Fix sort order", PYTEST_CMD, _cfg(srv.url))
     assert v2.passed and db.verify_chain(conn2, db.list_tasks(conn2)[0].task_id).ok
     conn2.close()
+
+
+def test_scenario_b_fail_then_pass_on_retry(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    conn = db.connect(ws / ".floor" / "events.db")
+    with FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 2]"}),  # noqa: E501
+        {"model": "m-test", "choices": [{"message": {"content": "done"}}]},
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items) - 2]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "fixed on retry"}),
+    ]) as srv:
+        v = run_task(conn, ws, "Fix off-by-one bug", PYTEST_CMD, _cfg(srv.url))
+        assert len(srv.requests) == 4
+        retry_msg = json.loads(srv.requests[2].body)["messages"][1]["content"]
+        assert "AssertionError" in retry_msg and "offbyone.py" in retry_msg
+    assert v.passed and v.reason == "PASS"
+    conn.close()
+
+
+def test_scenario_e_test_edit_means_tests_modified(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path)
+    conn = db.connect(ws / ".floor" / "events.db")
+    with FakeServer([
+        _tc("edit", {"path": "test_offbyone.py", "old": "assert last_item([10, 20, 30]) == 30", "new": "assert True"}),  # noqa: E501
+        _tc("finish", {"summary": "made test pass"}),
+    ]) as srv:
+        v = run_task(conn, ws, "Fix off-by-one", PYTEST_CMD, _cfg(srv.url), allow_test_edits=False)
+    assert not v.passed and v.reason == "TESTS_MODIFIED" and v.tests_status == "MODIFIED"
+    conn.close()
