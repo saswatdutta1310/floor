@@ -61,6 +61,41 @@ def test_hash_test_surface_ignores_deps_and_skips_excluded_dirs(tmp_path: Path) 
     assert rep.removed == []
 
 
+def test_hash_test_surface_edge_cases(tmp_path: Path) -> None:
+    (tmp_path / "tests" / "unit").mkdir(parents=True)
+    (tmp_path / "tests" / "test_keep.py").write_text("assert True\n")
+    (tmp_path / "tests" / "test_del.py").write_text("assert True\n")
+    (tmp_path / "tests" / "unit" / "conftest.py").write_text("# sub conftest\n")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = -q\n")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\ndependencies = ["httpx>=0.29"]\n'
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+    )
+    outside = tmp_path / "outside.py"
+    outside.write_text("assert 1\n")
+    # Symlinked test file is ignored by hash_test_surface.
+    (tmp_path / "tests" / "test_link.py").symlink_to(outside)
+
+    before = hash_test_surface(tmp_path)
+    assert "tests/unit/conftest.py" in before
+    assert "tests/test_link.py" not in before
+
+    # Deleting a test file, editing subdir conftest, editing [tool.pytest.ini_options],
+    # and whitespace-only edit of pytest.ini (hashed as raw bytes) all trip tamper detection.
+    (tmp_path / "tests" / "test_del.py").unlink()
+    (tmp_path / "tests" / "unit" / "conftest.py").write_text("# changed\n")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = -q\n\n")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\ndependencies = ["httpx>=0.29"]\n'
+        '[tool.pytest.ini_options]\ntestpaths = ["tests", "other"]\n'
+    )
+
+    rep = diff_surface(before, hash_test_surface(tmp_path))
+    assert rep.removed == ["tests/test_del.py"]
+    assert rep.modified == ["pyproject.toml", "pytest.ini", "tests/unit/conftest.py"]
+    assert rep.added == []
+
+
 def test_run_check_scrubs_env_handles_bad_cmd_and_kills_pg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
