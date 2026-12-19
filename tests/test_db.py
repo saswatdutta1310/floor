@@ -33,3 +33,23 @@ def test_connect_creates_schema_and_blocks_mutations(tmp_path: Path) -> None:
     with pytest.raises(sqlite3.DatabaseError, match="append-only"):
         conn.execute("DELETE FROM blobs WHERE sha256='abc'")
     conn.close()
+
+
+def test_canonical_and_append(tmp_path: Path) -> None:
+    from floor.db import append, canonical
+
+    assert canonical({"b": 1, "a": "α"}) == '{"a":"α","b":1}'
+    with pytest.raises(ValueError):
+        canonical({"x": float("nan")})
+    with pytest.raises(TypeError):
+        canonical({"x": {1, 2}})
+
+    conn = connect(tmp_path / "ledger.db")
+    with pytest.raises(ValueError, match="unknown event kind"):
+        append(conn, "t1", "bogus", {})
+
+    e0 = append(conn, "t1", "task_start", {"goal": "fix"}, ts_ms=1000)
+    e1 = append(conn, "t1", "task_end", {"ok": True}, ts_ms=2000)
+    assert e0.seq == 0 and e0.prev == "0" * 64
+    assert e1.seq == 1 and e1.prev == e0.hash and e1.hash != e0.hash
+    conn.close()
