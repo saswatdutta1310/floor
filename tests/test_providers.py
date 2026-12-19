@@ -110,3 +110,29 @@ def test_usage_normalization_and_native_tool_calls() -> None:
         r2 = client.complete([{"role": "user", "content": "2"}])
         assert r2.tokens_in is None and r2.tokens_out is None
         assert r2.tool_calls == []
+
+
+def test_text_tool_call_fallback_and_ambiguity() -> None:
+    def _msg(content: str) -> dict:
+        return {"model": "qwen", "choices": [{"message": {"content": content}}]}
+
+    cases = [
+        _msg('{"tool": "run", "args": {"cmd": "pytest"}}'),
+        _msg('```json\n{"tool": "edit", "args": {"path": "x.py"}}\n```'),
+        _msg('Sure! {"tool": "run", "args": {}}'),
+        _msg('{"tool": "a", "args": {}}\n{"tool": "b", "args": {}}'),
+        _msg('{"tool": "a", "args": "not-a-dict"}'),
+    ]
+    with FakeServer(cases) as srv:
+        client = ChatClient(_local(srv.url), backoff=0.001)
+        r1 = client.complete([{"role": "user", "content": "1"}])
+        assert len(r1.tool_calls) == 1
+        assert r1.tool_calls[0].name == "run"
+        assert r1.tool_calls[0].arguments == {"cmd": "pytest"}
+
+        r2 = client.complete([{"role": "user", "content": "2"}])
+        assert len(r2.tool_calls) == 1
+        assert r2.tool_calls[0].name == "edit"
+
+        for _ in range(3):
+            assert client.complete([{"role": "user", "content": "x"}]).tool_calls == []

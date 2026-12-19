@@ -115,6 +115,8 @@ class ChatClient:
                 tool_calls.append(ToolCall(str(tc.get("id") or f"tc-{idx}"), str(fn["name"]), args))
             except (KeyError, TypeError, ValueError) as exc:
                 raise ProviderError("bad_response", "malformed tool call", code) from exc
+        if not tool_calls and text:
+            tool_calls = _parse_text_tool_call(text)
         return Completion(
             text=text,
             tool_calls=tool_calls,
@@ -123,3 +125,27 @@ class ChatClient:
             latency_ms=latency_ms,
             model=str(data.get("model") or self.provider.model),
         )
+
+
+def _parse_text_tool_call(text: str) -> list[ToolCall]:
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if len(lines) < 3 or lines[-1].strip() != "```":
+            return []
+        s = "\n".join(lines[1:-1]).strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return []
+    try:
+        obj = json.loads(s)
+    except ValueError:
+        return []
+    if (
+        isinstance(obj, dict)
+        and set(obj.keys()) == {"tool", "args"}
+        and isinstance(obj["tool"], str)
+        and obj["tool"]
+        and isinstance(obj["args"], dict)
+    ):
+        return [ToolCall(id="text-0", name=obj["tool"], arguments=obj["args"])]
+    return []
