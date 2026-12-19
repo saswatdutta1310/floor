@@ -206,3 +206,63 @@ def test_blast_tracker_same_file_and_deletes() -> None:
     # Deletions count toward the line budget.
     assert bt.record("same.py", 0, 11) == "pause"
     assert bt.lines == 31
+
+
+def test_classify_command_edge_cases_and_quoting() -> None:
+    allow = ["pytest", "python -m pytest", "git status", "git diff"]
+    # Note: an allowed `pytest` runs repo code (tests/conftest.py) by design.
+    assert classify_command("pytest; rm -rf ~", allow) == "prompt"
+    assert classify_command("FOO=1 pytest", allow) == "prompt"
+    assert classify_command("pytestx", allow) == "prompt"
+    assert classify_command("pytest-evil", allow) == "prompt"
+    assert classify_command('python -c "import os"', allow) == "prompt"
+    assert classify_command("git -c core.sshCommand=evil diff", allow) == "prompt"
+
+    # Quoting tricks: shlex tokenizes quotes before allow-list comparison.
+    assert classify_command("'pytest' -q", allow) == "allow"
+    assert classify_command('"py""test" -q', allow) == "allow"
+    assert classify_command('"pytest; rm -rf ~"', allow) == "prompt"
+    assert classify_command("pytest 'unclosed", allow) == "prompt"
+    assert classify_command("", allow) == "deny"
+
+
+def test_approve_edge_cases_and_no_env_or_stdin_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeTty(io.StringIO):
+        def write(self, s: str) -> int:
+            return len(s)
+
+    real_open = builtins.open
+
+    def _with_tty(reply: str) -> None:
+        monkeypatch.setattr(
+            builtins,
+            "open",
+            lambda file, *a, **kw: _FakeTty(reply)
+            if file == "/dev/tty"
+            else real_open(file, *a, **kw),  # type: ignore[arg-type]
+        )
+
+    _with_tty("Y\n")
+    assert approve("Proceed?") is True
+    _with_tty("yes\n")
+    assert approve("Proceed?") is True
+    _with_tty("YES\n")
+    assert approve("Proceed?") is True
+    _with_tty("")  # EOF
+    assert approve("Proceed?") is False
+    _with_tty("   \n")  # empty answer
+    assert approve("Proceed?") is False
+    _with_tty("n\n")
+    assert approve("Proceed?") is False
+
+    # Model cannot approve via env vars or stdin when /dev/tty is unavailable.
+    monkeypatch.setenv("FLOOR_APPROVE", "yes")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("yes\ny\n"))
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda file, *a, **kw: (_ for _ in ()).throw(OSError("no tty"))
+        if file == "/dev/tty"
+        else real_open(file, *a, **kw),
+    )
+    assert approve("Proceed?") is False
