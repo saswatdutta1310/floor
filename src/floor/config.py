@@ -92,12 +92,16 @@ class Check:
 def load_config(root: Path | str, env: Mapping[str, str] | None = None) -> Config:
     """Load config from FLOOR_CONFIG, <root>/floor.toml, or ~/.config/floor/config.toml."""
     env_map = os.environ if env is None else env
-    candidates = [
-        Path(env_map["FLOOR_CONFIG"]) if env_map.get("FLOOR_CONFIG") else None,
-        Path(root) / "floor.toml",
-        Path.home() / ".config" / "floor" / "config.toml",
-    ]
-    path = next((p for p in candidates if p is not None and p.is_file()), None)
+    if floor_cfg := env_map.get("FLOOR_CONFIG"):
+        path: Path | None = Path(floor_cfg)
+        if not path.is_file():
+            raise ConfigError(f"FLOOR_CONFIG not found: {path}")
+    else:
+        candidates = [
+            Path(root) / "floor.toml",
+            Path.home() / ".config" / "floor" / "config.toml",
+        ]
+        path = next((p for p in candidates if p.is_file()), None)
     if path is None:
         raise ConfigError(f"no config found\n\nStarter floor.toml:\n{STARTER_TOML}")
     try:

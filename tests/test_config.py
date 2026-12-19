@@ -135,3 +135,13 @@ def test_config_toml_syntax_error_includes_line_and_missing_floor_config(
     missing_cfg = tmp_path / "does_not_exist.toml"
     with pytest.raises(ConfigError, match="no config found|not found"):
         load_config(empty_dir, env={"FLOOR_CONFIG": str(missing_cfg)})
+
+
+def test_missing_floor_config_does_not_fall_back_to_local_file(tmp_path: Path) -> None:
+    (tmp_path / "floor.toml").write_text(
+        'ladder = ["local"]\n[[providers]]\nname = "local"\n'
+        'base_url = "http://localhost:11434/v1"\nmodel = "m1"\nlocal = true\n'
+    )
+    missing_cfg = tmp_path / "missing.toml"
+    with pytest.raises(ConfigError, match="FLOOR_CONFIG"):
+        load_config(tmp_path, env={"FLOOR_CONFIG": str(missing_cfg)})
