@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from floor.db import append, connect, iter_events, verify_chain
+from floor.db import append, canonical, connect, iter_events, verify_chain
 
 
 def test_connect_creates_schema_and_blocks_mutations(tmp_path: Path) -> None:
@@ -187,3 +187,50 @@ def test_deleting_last_event_leaves_valid_shorter_chain(tmp_path: Path) -> None:
     assert after.head == hashes[-2]
     assert after.head != before.head
     conn.close()
+
+
+def test_canonical_json_rejects_invalid_types_and_roundtrips_indic_text(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "canonical.db")
+
+    # Unknown kind, set(), NaN/Inf, and bytes are all rejected.
+    with pytest.raises(ValueError, match="unknown event kind"):
+        append(conn, "t1", "not_a_real_kind", {"ok": True})
+    for bad_obj, exc_type in [
+        ({"s": {1, 2}}, TypeError),
+        ({"b": b"raw-bytes"}, TypeError),
+        ({"n": float("nan")}, ValueError),
+        ({"inf": float("inf")}, ValueError),
+    ]:
+        with pytest.raises(exc_type):
+            canonical(bad_obj)
+        with pytest.raises(exc_type):
+            append(conn, "t1", "tool_call", bad_obj)
+
+    # Hindi and Bengali strings round-trip and hash stably regardless of key order.
+    hi = "नमस्ते दुनिया: फ़ाइल नहीं मिली"
+    bn = "হ্যালো বিশ্ব: ফাইল পাওয়া যায়নি"
+    payload_a = {"bn": bn, "hi": hi, "nested": {"z": 1, "a": [hi, bn]}}
+    payload_b = {"hi": hi, "nested": {"a": [hi, bn], "z": 1}, "bn": bn}
+
+    assert canonical(payload_a) == canonical(payload_b)
+    assert hi in canonical(payload_a) and bn in canonical(payload_a)
+
+    e0 = append(conn, "t_indic", "task_start", payload_a, ts_ms=12345)
+    e1 = append(conn, "t_indic_2", "task_start", payload_b, ts_ms=12345)
+    # Different task_ids yield different hashes, but same payload canonicalization.
+    assert e0.hash != e1.hash
+
+    # Same task_id + ts_ms + kind + reordered keys -> identical hash.
+    conn2 = connect(tmp_path / "canonical2.db")
+    e0_copy = append(conn2, "t_indic", "task_start", payload_b, ts_ms=12345)
+    assert e0_copy.hash == e0.hash
+
+    events = list(iter_events(conn, "t_indic"))
+    assert len(events) == 1
+    assert events[0].data == payload_a
+    assert events[0].data["hi"] == hi
+    assert events[0].data["bn"] == bn
+    assert verify_chain(conn, "t_indic").ok
+
+    conn.close()
+    conn2.close()
