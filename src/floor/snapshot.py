@@ -7,10 +7,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
 
+from floor.db import Event, append, iter_events
 from floor.policy import denied
 
 _EXCLUDES = frozenset({".git", ".floor", "node_modules", ".venv", "__pycache__"})
@@ -133,3 +137,64 @@ def select_backend(root: Path | str) -> tuple[str, SnapshotBackend]:
     if (Path(root) / ".rewind").is_dir() and shutil.which("rewind") is not None:
         return "rewind", RewindBackend()
     return "copy", CopyBackend()
+
+
+def acquire_lock(root: Path | str) -> Path:
+    """Acquire .floor/lock with O_EXCL, cleaning up stale pids."""
+    lock = Path(root).resolve() / ".floor" / "lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, str(os.getpid()).encode())
+            finally:
+                os.close(fd)
+            return lock
+        except FileExistsError:
+            try:
+                pid = int(lock.read_text().strip())
+                os.kill(pid, 0)
+            except (ValueError, ProcessLookupError, OSError):
+                lock.unlink(missing_ok=True)
+                continue
+            raise SnapshotError(f"task lock held by pid {pid}") from None
+    raise SnapshotError("could not acquire task lock")
+
+
+def release_lock(root: Path | str) -> None:
+    """Release .floor/lock if present."""
+    (Path(root).resolve() / ".floor" / "lock").unlink(missing_ok=True)
+
+
+@contextmanager
+def task_lock(root: Path | str) -> Iterator[Path]:
+    """Context manager for exclusive .floor/lock."""
+    lock = acquire_lock(root)
+    try:
+        yield lock
+    finally:
+        release_lock(root)
+
+
+def take_snapshot(conn: sqlite3.Connection, root: Path | str, task_id: str) -> Event:
+    """Take a workspace snapshot and record the snapshot event."""
+    name, backend = select_backend(root)
+    snap_id = backend.take(Path(root), task_id)
+    files, total = getattr(backend, "last_stats", (0, 0))
+    data = {"backend": name, "snap_id": snap_id, "files": files, "bytes": total}
+    return append(conn, task_id, "snapshot", data)
+
+
+def undo(conn: sqlite3.Connection, root: Path | str, task_id: str) -> Event | None:
+    """Restore the task's snapshot and append an undo event; second undo is a no-op."""
+    events = list(iter_events(conn, task_id))
+    if any(e.kind == "undo" for e in events):
+        return None
+    snap_ev = next((e for e in events if e.kind == "snapshot"), None)
+    if snap_ev is None:
+        raise SnapshotError(f"no snapshot found for task {task_id}")
+    bname, snap_id = snap_ev.data["backend"], snap_ev.data["snap_id"]
+    backend: SnapshotBackend = RewindBackend() if bname == "rewind" else CopyBackend()
+    backend.restore(Path(root), snap_id)
+    return append(conn, task_id, "undo", {"backend": bname, "snap_id": snap_id})

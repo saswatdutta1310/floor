@@ -7,7 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from floor.snapshot import CopyBackend, RewindBackend, SnapshotError, select_backend
+from floor.db import connect, iter_events
+from floor.snapshot import (
+    CopyBackend,
+    RewindBackend,
+    SnapshotError,
+    acquire_lock,
+    release_lock,
+    select_backend,
+    take_snapshot,
+    undo,
+)
 
 
 def test_copy_backend_take_and_restore_byte_identical(tmp_path: Path) -> None:
@@ -80,3 +90,44 @@ def test_rewind_backend_with_fake_script_and_select_backend(
     assert snap_id == "7"
     backend.restore(root, snap_id)
     assert log_file.read_text().splitlines() == ["save floor:t1", "restore 7"]
+
+
+def test_task_lock_stale_cleanup_and_contention(tmp_path: Path) -> None:
+    acquire_lock(tmp_path)
+    with pytest.raises(SnapshotError, match="task lock held"):
+        acquire_lock(tmp_path)
+    release_lock(tmp_path)
+
+    lock = tmp_path / ".floor" / "lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("99999999")
+    acquire_lock(tmp_path)
+    assert int(lock.read_text()) == os.getpid()
+    release_lock(tmp_path)
+
+
+def test_take_snapshot_and_idempotent_undo(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "file.txt").write_text("v1")
+    (root / ".env").write_text("KEEP=1")
+    conn = connect(tmp_path / "events.db")
+
+    ev = take_snapshot(conn, root, "t-undo")
+    assert ev.kind == "snapshot"
+    assert ev.data["backend"] == "copy"
+    assert ev.data["files"] == 1
+
+    (root / "file.txt").write_text("v2")
+    (root / "extra.txt").write_text("junk")
+    (root / ".env").write_text("KEEP=2")
+
+    u1 = undo(conn, root, "t-undo")
+    assert u1 is not None and u1.kind == "undo"
+    assert (root / "file.txt").read_text() == "v1"
+    assert not (root / "extra.txt").exists()
+    assert (root / ".env").read_text() == "KEEP=2"
+
+    assert undo(conn, root, "t-undo") is None
+    assert [e.kind for e in iter_events(conn, "t-undo")] == ["snapshot", "undo"]
+    conn.close()
