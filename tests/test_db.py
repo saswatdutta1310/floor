@@ -53,3 +53,35 @@ def test_canonical_and_append(tmp_path: Path) -> None:
     assert e0.seq == 0 and e0.prev == "0" * 64
     assert e1.seq == 1 and e1.prev == e0.hash and e1.hash != e0.hash
     conn.close()
+
+
+def test_verify_chain_iter_list_and_blobs(tmp_path: Path) -> None:
+    from floor.db import append, get_blob, iter_events, list_tasks, put_blob, verify_chain
+
+    conn = connect(tmp_path / "ledger.db")
+    empty = verify_chain(conn, "missing")
+    assert empty.ok and empty.count == 0 and empty.head is None
+
+    append(conn, "t1", "task_start", {"a": 1}, ts_ms=100)
+    e1 = append(conn, "t1", "task_end", {"b": 2}, ts_ms=200)
+    append(conn, "t2", "task_start", {"a": 2}, ts_ms=300)
+
+    res = verify_chain(conn, "t1")
+    assert res.ok and res.count == 2 and res.head == e1.hash
+    assert [e.kind for e in iter_events(conn, "t1")] == ["task_start", "task_end"]
+
+    tasks = list_tasks(conn)
+    assert [t.task_id for t in tasks] == ["t2", "t1"]
+    assert tasks[1].first_ts == 100 and tasks[1].last_ts == 200 and tasks[1].count == 2
+
+    sha = put_blob(conn, b"hello")
+    assert put_blob(conn, b"hello") == sha
+    assert get_blob(conn, sha) == b"hello"
+    assert get_blob(conn, "0" * 64) is None
+
+    # Simulate deliberate tampering by dropping trigger.
+    conn.execute("DROP TRIGGER events_no_update")
+    conn.execute("UPDATE events SET data='{\"b\":99}' WHERE task_id='t1' AND seq=1")
+    bad = verify_chain(conn, "t1")
+    assert not bad.ok and bad.bad_seq == 1 and bad.reason == "hash mismatch"
+    conn.close()
