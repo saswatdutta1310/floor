@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import sys
 import tomllib
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -27,8 +30,6 @@ class _Strict(BaseModel):
 
 
 class Provider(_Strict):
-    """Model provider configuration."""
-
     name: str
     base_url: str
     model: str
@@ -39,21 +40,19 @@ class Provider(_Strict):
 
     @field_validator("api_key_env")
     @classmethod
-    def _check_env_name(cls, v: str | None) -> str | None:
+    def _check_env(cls, v: str | None) -> str | None:
         if v is not None and not _ENV_RE.match(v):
-            raise ValueError("must be an env var name matching ^[A-Z_][A-Z0-9_]*$")
+            raise ValueError("must match ^[A-Z_][A-Z0-9_]*$")
         return v
 
     @model_validator(mode="after")
-    def _require_key_for_remote(self) -> Provider:
+    def _require_key(self) -> Provider:
         if not self.local and not self.api_key_env:
             raise ValueError("api_key_env is required when local is false")
         return self
 
 
 class Policy(_Strict):
-    """Execution guardrails."""
-
     max_files: int = 5
     max_lines: int = 200
     allow_commands: list[str] = Field(
@@ -63,14 +62,10 @@ class Policy(_Strict):
 
 
 class Language(_Strict):
-    """Output explanation language."""
-
     explain: Literal["en", "hi", "bn"] = "en"
 
 
 class Config(_Strict):
-    """Top-level floor configuration."""
-
     providers: list[Provider]
     ladder: list[str] = Field(min_length=1, max_length=2)
     policy: Policy = Field(default_factory=Policy)
@@ -87,10 +82,11 @@ class Config(_Strict):
         return self
 
 
-def _format_errors(exc: ValidationError) -> str:
-    return "\n".join(
-        f"{'.'.join(str(x) for x in e['loc']) or 'config'}: {e['msg']}" for e in exc.errors()
-    )
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: Literal["ok", "warn", "fail"]
+    detail: str
 
 
 def load_config(root: Path | str, env: Mapping[str, str] | None = None) -> Config:
@@ -106,9 +102,48 @@ def load_config(root: Path | str, env: Mapping[str, str] | None = None) -> Confi
         raise ConfigError(f"no config found\n\nStarter floor.toml:\n{STARTER_TOML}")
     try:
         with path.open("rb") as f:
-            raw = tomllib.load(f)
-        return Config.model_validate(raw)
+            return Config.model_validate(tomllib.load(f))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
     except ValidationError as exc:
-        raise ConfigError(_format_errors(exc)) from exc
+        msg = "\n".join(
+            f"{'.'.join(str(x) for x in e['loc']) or 'config'}: {e['msg']}" for e in exc.errors()
+        )
+        raise ConfigError(msg) from exc
+
+
+def doctor(root: Path | str, env: Mapping[str, str] | None = None) -> list[Check]:
+    """Run zero-network environment checks and return Check results."""
+    env_map, root_p, cfg = os.environ if env is None else env, Path(root), None
+    py_ok = sys.version_info >= (3, 12)
+    checks = [Check("python>=3.12", "ok" if py_ok else "fail", sys.version.split()[0])]
+    try:
+        cfg = load_config(root_p, env_map)
+        checks.append(Check("config", "ok", f"ladder={','.join(cfg.ladder)}"))
+    except ConfigError as exc:
+        s = str(exc)
+        detail = s if STARTER_TOML in s else f"{s}\n\nStarter floor.toml:\n{STARTER_TOML}"
+        checks.append(Check("config", "fail", detail))
+    fdir = root_p / ".floor"
+    w_ok = (fdir.is_dir() and os.access(fdir, os.W_OK | os.X_OK)) or (
+        not fdir.exists() and os.access(root_p, os.W_OK | os.X_OK)
+    )
+    checks.append(Check(".floor/", "ok" if w_ok else "fail", "writable" if w_ok else "read-only"))
+    has_bin, has_dir = shutil.which("rewind") is not None, (root_p / ".rewind").is_dir()
+    rw_status = "ok" if has_bin == has_dir else "warn"
+    checks.append(Check("rewind", rw_status, f"bin={has_bin} dir={has_dir}"))
+    if cfg is not None:
+        remotes = [p for p in cfg.providers if not p.local]
+        if not remotes:
+            checks.append(Check("api_keys", "ok", "all providers local"))
+        for p in remotes:
+            is_set = bool(env_map.get(p.api_key_env or ""))
+            st, word = ("ok", "set") if is_set else ("fail", "missing")
+            checks.append(Check(f"api_key:{p.name}", st, f"{p.api_key_env} {word}"))
+    try:
+        with open("/dev/tty", "rb"):
+            checks.append(Check("tty", "ok", "/dev/tty openable"))
+    except OSError:
+        checks.append(Check("tty", "warn", "approvals will fail closed"))
+    checks.append(Check("platform", "warn" if sys.platform == "win32" else "ok", sys.platform))
+    return checks

@@ -26,13 +26,13 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS blobs (sha256 TEXT PRIMARY KEY, body BLOB NOT NULL);
 -- Triggers stop accidental mutation; the chain is what detects deliberate edits.
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
-BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
-BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+    BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS blobs_no_update BEFORE UPDATE ON blobs
-BEGIN SELECT RAISE(ABORT, 'blobs are append-only'); END;
+    BEGIN SELECT RAISE(ABORT, 'blobs are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS blobs_no_delete BEFORE DELETE ON blobs
-BEGIN SELECT RAISE(ABORT, 'blobs are append-only'); END;
+    BEGIN SELECT RAISE(ABORT, 'blobs are append-only'); END;
 """
 
 
@@ -82,8 +82,7 @@ def append(
     """Append a hash-chained event to the ledger."""
     if kind not in KINDS:
         raise ValueError(f"unknown event kind: {kind}")
-    payload = canonical(data)
-    ts = int(time.time() * 1000) if ts_ms is None else ts_ms
+    payload, ts = canonical(data), int(time.time() * 1000) if ts_ms is None else ts_ms
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
@@ -104,21 +103,15 @@ def append(
 
 def iter_events(conn: sqlite3.Connection, task_id: str) -> Iterator[Event]:
     """Yield events for a task in sequence order."""
-    cur = conn.execute(
-        "SELECT task_id, seq, ts_ms, kind, data, prev, hash"
-        " FROM events WHERE task_id = ? ORDER BY seq",
-        (task_id,),
-    )
-    for t_id, seq, ts_ms, kind, data_str, prev, digest in cur:
+    sql = "SELECT task_id,seq,ts_ms,kind,data,prev,hash FROM events WHERE task_id=? ORDER BY seq"
+    for t_id, seq, ts_ms, kind, data_str, prev, digest in conn.execute(sql, (task_id,)):
         yield Event(t_id, seq, ts_ms, kind, json.loads(data_str), prev, digest)
 
 
 def verify_chain(conn: sqlite3.Connection, task_id: str) -> ChainResult:
     """Verify contiguous sequence numbers, prev links, and hashes for a task."""
-    rows = conn.execute(
-        "SELECT seq, ts_ms, kind, data, prev, hash FROM events WHERE task_id = ? ORDER BY seq",
-        (task_id,),
-    ).fetchall()
+    sql = "SELECT seq, ts_ms, kind, data, prev, hash FROM events WHERE task_id = ? ORDER BY seq"
+    rows = conn.execute(sql, (task_id,)).fetchall()
     expected_prev, head = _GENESIS, None
     for idx, (seq, ts_ms, kind, data_str, prev, digest) in enumerate(rows):
         if seq != idx:
