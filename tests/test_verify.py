@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-from floor.verify import diff_surface, hash_test_surface
+import pytest
+
+from floor.verify import diff_surface, hash_test_surface, run_check
 
 
 def test_hash_test_surface_ignores_deps_and_skips_excluded_dirs(tmp_path: Path) -> None:
@@ -49,3 +52,31 @@ def test_hash_test_surface_ignores_deps_and_skips_excluded_dirs(tmp_path: Path) 
     assert rep.added == ["tests/test_new.py"]
     assert rep.modified == ["tests/conftest.py"]
     assert rep.removed == []
+
+
+def test_run_check_scrubs_env_handles_bad_cmd_and_kills_pg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-sentinel-secret")
+    res = run_check(
+        tmp_path,
+        f'{sys.executable} -c "import os; print(os.environ.get(\'OPENAI_API_KEY\', \'MISSING\'))"',
+        timeout=5,
+    )
+    assert res.exit_code == 0
+    assert not res.timed_out
+    assert res.tail.strip() == "MISSING"
+
+    empty = run_check(tmp_path, "   ", timeout=5)
+    assert empty.exit_code != 0 and not empty.timed_out
+    unknown = run_check(tmp_path, "definitely_nonexistent_floor_cmd_xyz", timeout=5)
+    assert unknown.exit_code != 0 and not unknown.timed_out
+
+    to = run_check(tmp_path, f'{sys.executable} -c "import time; time.sleep(5)"', timeout=0.1)
+    assert to.timed_out is True and to.exit_code != 0
+
+    many = run_check(
+        tmp_path, f'{sys.executable} -c "for i in range(60): print(i)"', timeout=5
+    )
+    assert len(many.tail.splitlines()) == 40
+    assert many.tail.splitlines()[0] == "20"
