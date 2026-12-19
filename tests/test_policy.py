@@ -228,6 +228,12 @@ def test_classify_command_edge_cases_and_quoting() -> None:
     # Shell operators/subshells attached to args must still trigger prompt.
     assert classify_command("pytest -q; rm -rf ~", allow) == "prompt"
     assert classify_command("pytest -q&&rm -rf /", allow) == "prompt"
+    assert classify_command("pytest >> out.txt", allow) == "prompt"
+    assert classify_command("pytest << EOF", allow) == "prompt"
+    assert classify_command("pytest <<< hi", allow) == "prompt"
+    assert classify_command("pytest |& cat", allow) == "prompt"
+    assert classify_command("pytest &> out.txt", allow) == "prompt"
+    assert classify_command("pytest ;; rm -rf /", allow) == "prompt"
     assert classify_command("pytest $(whoami)", allow) == "prompt"
     assert classify_command('pytest "$(whoami)"', allow) == "prompt"
     assert classify_command("pytest `id`", allow) == "prompt"

@@ -101,7 +101,7 @@ class BlastTracker:
         return "allow"
 
 
-_META = frozenset({";", "&&", "||", "|", ">", "<", "&", "(", ")"})
+_META_CHARS = frozenset(";|&><()")
 _DENY_CMDS = frozenset({"sudo", "su"})
 
 
@@ -124,7 +124,7 @@ def classify_command(
         return "prompt"
     if not tokens or any(tok in _DENY_CMDS for tok in tokens):
         return "deny"
-    if any(tok in _META for tok in tokens):
+    if any(tok and set(tok) <= _META_CHARS for tok in tokens):
         return "prompt"
     if is_str and any("$(" in tok or "`" in tok for tok in tokens):
         return "prompt"
