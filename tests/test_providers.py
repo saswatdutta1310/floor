@@ -75,3 +75,38 @@ def test_timeout_and_malformed_json() -> None:
         with pytest.raises(ProviderError) as e_bad:
             client.complete([{"role": "user", "content": "bad"}])
         assert e_bad.value.kind == "bad_response"
+
+
+def test_usage_normalization_and_native_tool_calls() -> None:
+    with_usage = {
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path": "a.py"}'},
+                        }
+                    ],
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+    }
+    no_usage = {"model": "qwen", "choices": [{"message": {"content": "done"}}]}
+    with FakeServer([with_usage, no_usage]) as srv:
+        client = ChatClient(_local(srv.url), backoff=0.001)
+        r1 = client.complete([{"role": "user", "content": "1"}])
+        assert r1.tokens_in == 12 and r1.tokens_out == 8
+        assert r1.latency_ms >= 0
+        assert r1.model == "gpt-4o-mini"
+        assert len(r1.tool_calls) == 1
+        assert r1.tool_calls[0].name == "read_file"
+        assert r1.tool_calls[0].arguments == {"path": "a.py"}
+
+        r2 = client.complete([{"role": "user", "content": "2"}])
+        assert r2.tokens_in is None and r2.tokens_out is None
+        assert r2.tool_calls == []

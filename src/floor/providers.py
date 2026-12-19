@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -101,11 +102,24 @@ class ChatClient:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise ProviderError("bad_response", "malformed completion response", code) from exc
         text = msg.get("content") or ""
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        tin, tout = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        tool_calls: list[ToolCall] = []
+        for idx, tc in enumerate(msg.get("tool_calls") or []):
+            try:
+                fn = tc["function"]
+                raw_args = fn.get("arguments", "{}")
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(args, dict):
+                    raise TypeError("arguments must be object")
+                tool_calls.append(ToolCall(str(tc.get("id") or f"tc-{idx}"), str(fn["name"]), args))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ProviderError("bad_response", "malformed tool call", code) from exc
         return Completion(
             text=text,
-            tool_calls=[],
-            tokens_in=None,
-            tokens_out=None,
+            tool_calls=tool_calls,
+            tokens_in=tin if type(tin) is int else None,
+            tokens_out=tout if type(tout) is int else None,
             latency_ms=latency_ms,
             model=str(data.get("model") or self.provider.model),
         )
