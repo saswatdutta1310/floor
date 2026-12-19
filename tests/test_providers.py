@@ -7,8 +7,8 @@ import json
 import pytest
 from fake_server import FakeServer
 
-from floor.config import Provider
-from floor.providers import ChatClient, ProviderError
+from floor.config import Config, Provider
+from floor.providers import ChatClient, Completion, Ladder, ProviderError
 
 
 def _local(url: str) -> Provider:
@@ -136,3 +136,39 @@ def test_text_tool_call_fallback_and_ambiguity() -> None:
 
         for _ in range(3):
             assert client.complete([{"role": "user", "content": "x"}]).tool_calls == []
+
+
+def test_ladder_ordering_privacy_tags_and_cost() -> None:
+    p_local = Provider(name="local", base_url="http://127.0.0.1:1/v1", model="qwen", local=True)
+    p_cloud = Provider(
+        name="openai",
+        base_url="https://api.example/v1",
+        model="gpt-4o",
+        local=False,
+        api_key_env="OPENAI_API_KEY",
+        cost_in_per_mtok=2.5,
+        cost_out_per_mtok=10.0,
+    )
+    p_noprice = Provider(
+        name="other", base_url="https://other/v1", model="m", local=False, api_key_env="OTHER_KEY"
+    )
+    cfg = Config(providers=[p_cloud, p_local, p_noprice], ladder=["local", "openai"])
+    ladder = Ladder(cfg)
+
+    assert ladder.current() == p_local
+    assert ladder.privacy_tag(p_local) == "local"
+    assert ladder.privacy_tag(p_cloud) == "code-sent-to-openai"
+    assert ladder.leaves_local(p_local, p_cloud) is True
+    assert ladder.leaves_local(p_cloud, p_local) is False
+
+    nxt = ladder.next()
+    assert nxt == p_cloud
+    assert ladder.current() == p_cloud
+    assert ladder.next() is None
+
+    c_with = Completion("ok", [], tokens_in=1000, tokens_out=500, latency_ms=10, model="gpt-4o")
+    c_none = Completion("ok", [], tokens_in=None, tokens_out=500, latency_ms=10, model="gpt-4o")
+    assert ladder.cost(p_local, c_none) == 0.0
+    assert ladder.cost(p_noprice, c_with) is None
+    assert ladder.cost(p_cloud, c_none) is None
+    assert ladder.cost(p_cloud, c_with) == pytest.approx((1000 * 2.5 + 500 * 10.0) / 1_000_000.0)
