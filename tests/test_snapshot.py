@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from floor.snapshot import CopyBackend, SnapshotError
+from floor.snapshot import CopyBackend, RewindBackend, SnapshotError, select_backend
 
 
 def test_copy_backend_take_and_restore_byte_identical(tmp_path: Path) -> None:
@@ -51,3 +51,32 @@ def test_copy_backend_refuses_over_200mb(tmp_path: Path, monkeypatch: pytest.Mon
     (tmp_path / "big.bin").write_bytes(b"0" * 11)
     with pytest.raises(SnapshotError, match="200 MB"):
         CopyBackend().take(tmp_path, "task-big")
+
+
+def test_rewind_backend_with_fake_script_and_select_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert select_backend(root)[0] == "copy"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "rewind_calls.log"
+    fake = bin_dir / "rewind"
+    fake.write_text(
+        f"#!/bin/sh\necho \"$*\" >> {log_file}\n"
+        'if [ "$1" = "save" ]; then echo \'Saved #7 "floor:t1" (1 file changed: +1 ~0 -0)\'; fi\n'
+    )
+    os.chmod(fake, 0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    (root / ".rewind").mkdir()
+    name, backend = select_backend(root)
+    assert name == "rewind"
+    assert isinstance(backend, RewindBackend)
+
+    snap_id = backend.take(root, "t1")
+    assert snap_id == "7"
+    backend.restore(root, snap_id)
+    assert log_file.read_text().splitlines() == ["save floor:t1", "restore 7"]

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Protocol
 
@@ -98,3 +100,36 @@ class CopyBackend:
             else:
                 dst.write_bytes(src.read_bytes())
                 os.chmod(dst, int(entry["mode"]))
+
+
+class RewindBackend:
+    """Snapshot backend delegating to the `rewind` CLI."""
+
+    def take(self, root: Path, task_id: str) -> str:
+        try:
+            res = subprocess.run(
+                ["rewind", "save", f"floor:{task_id}"],
+                cwd=root, capture_output=True, text=True, check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise SnapshotError(f"rewind save failed: {exc}") from exc
+        m = re.search(r"#(\d+)", res.stdout)
+        if not m:
+            raise SnapshotError(f"could not parse rewind snapshot id from: {res.stdout!r}")
+        return m.group(1)
+
+    def restore(self, root: Path, snap_id: str) -> None:
+        try:
+            subprocess.run(
+                ["rewind", "restore", snap_id],
+                cwd=root, capture_output=True, text=True, check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise SnapshotError(f"rewind restore failed: {exc}") from exc
+
+
+def select_backend(root: Path | str) -> tuple[str, SnapshotBackend]:
+    """Select RewindBackend when .rewind/ and `rewind` on PATH exist, else CopyBackend."""
+    if (Path(root) / ".rewind").is_dir() and shutil.which("rewind") is not None:
+        return "rewind", RewindBackend()
+    return "copy", CopyBackend()
