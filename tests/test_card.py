@@ -6,7 +6,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from floor.card import reduce, reduce_until
+from floor.card import reduce, reduce_until, render_card
 from floor.db import Event
 
 
@@ -80,3 +80,25 @@ def test_reduce_cost_sum_and_blocks_and_tamper() -> None:
     assert len(s.blocks) == 1 and len(s.approvals) == 1
     assert not s.chain_ok
     assert s.attempts[0].tokens_in == 30 and s.attempts[0].latency_ms == 25
+
+
+def test_render_card_bounds_unverified_and_invalid_chain() -> None:
+    evs = [
+        _ev(0, "task_start", {"goal": "g", "check": "pytest -q"}),
+        _ev(1, "model_call", {"model": "m1", "tokens_in": None, "tokens_out": None,
+                              "latency_ms": 12, "privacy": "local", "cost": None}),
+        _ev(2, "check_result", {"exit_code": 0}),
+        _ev(3, "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean", "attempt": 1}),  # noqa: E501
+    ]
+    card = render_card(reduce(evs))
+    lines = card.splitlines()
+    assert len(lines) <= 24
+    assert all(len(ln) <= 80 for ln in lines)
+    assert lines[0] == "PASS: your check `pytest -q` exited 0 on attempt 1. Tests untouched."
+    assert "unverified" in card
+    assert "Not covered by undo: shell side effects outside the repo" in card
+    assert "LOG INVALID" not in card
+
+    bad_card = render_card(reduce(evs, chain_ok=False))
+    assert "LOG INVALID" in bad_card
+    assert len(bad_card.splitlines()) <= 24

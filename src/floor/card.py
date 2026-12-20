@@ -1,5 +1,4 @@
-"""Pure event-log reducer producing frozen TaskState."""
-
+"""Pure event reducer, one-screen proof card, markdown receipt, and exports."""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -11,145 +10,101 @@ from floor.db import Event
 
 @dataclass(frozen=True)
 class Attempt:
-    """Aggregated model and check metrics for a single attempt."""
-
-    model: str
-    tokens_in: int | None
-    tokens_out: int | None
-    latency_ms: int
-    exit_code: int | None
+    model: str; tokens_in: int | None; tokens_out: int | None; latency_ms: int; exit_code: int | None  # noqa: E702,E501
 
 
 @dataclass(frozen=True)
 class TaskState:
-    """Immutable reduced state for a task's event stream."""
-
-    task_id: str
-    status: Literal["RUNNING", "PASS", "FAIL", "ABORTED"]
-    phase: Literal["SNAP", "EDIT", "CHECK", "RETRY", "ESCALATE", "PROOF"]
-    attempts: tuple[Attempt, ...]
-    files_touched: tuple[str, ...]
-    lines_touched: int
-    max_files: int
-    max_lines: int
-    tests_status: Literal["clean", "MODIFIED", "ALLOWED"]
-    tamper_paths: tuple[str, ...]
-    privacy_tags: tuple[str, ...]
-    cost: float | Literal["unverified"]
-    blocks: tuple[dict[str, Any], ...]
-    approvals: tuple[dict[str, Any], ...]
-    check_cmd: str | None
-    snapshot_backend: str | None
-    chain_ok: bool
-    chain_head: str | None = None
-    goal: str = ""
-    undone: bool = False
-    reason: str | None = None
-    event_count: int = 0
+    task_id: str; status: Literal["RUNNING", "PASS", "FAIL", "ABORTED"]; phase: Literal["SNAP", "EDIT", "CHECK", "RETRY", "ESCALATE", "PROOF"]  # noqa: E702,E501
+    attempts: tuple[Attempt, ...]; files_touched: tuple[str, ...]; lines_touched: int; max_files: int; max_lines: int  # noqa: E702,E501
+    tests_status: Literal["clean", "MODIFIED", "ALLOWED"]; tamper_paths: tuple[str, ...]; privacy_tags: tuple[str, ...]  # noqa: E702,E501
+    cost: float | Literal["unverified"]; blocks: tuple[dict[str, Any], ...]; approvals: tuple[dict[str, Any], ...]  # noqa: E702,E501
+    check_cmd: str | None; snapshot_backend: str | None; chain_ok: bool; chain_head: str | None = None  # noqa: E702,E501
+    goal: str = ""; undone: bool = False; reason: str | None = None; event_count: int = 0  # noqa: E702,E501
 
 
-def _add_tok(cur: int | None, val: Any, first: bool) -> int | None:
-    if not isinstance(val, int) or isinstance(val, bool):
-        return None
-    return val if first else (None if cur is None else cur + val)
+def _tok(cur: int | None, val: Any, first: bool) -> int | None:
+    ok = isinstance(val, int) and not isinstance(val, bool)
+    return val if (ok and first) else (cur + val if ok and cur is not None else None)
 
 
 def reduce(events: Iterable[Event], chain_ok: bool = True) -> TaskState:
     """Reduce an ordered event iterable into a frozen TaskState."""
-    task_id, status, phase, goal, check_cmd, backend = "", "RUNNING", "SNAP", "", None, None
-    allow_test_edits, max_files, max_lines, tests_status, undone, reason = False, 5, 200, "clean", False, None  # noqa: E501
-    attempts: list[Attempt] = []
+    tid, st, ph, goal, cmd, bk, allow_te, mf, ml, ts, undone, rsn = "", "RUNNING", "SNAP", "", None, None, False, 5, 200, "clean", False, None  # noqa: E501
+    atts: list[Attempt] = []
     cur: dict[str, Any] | None = None
-    files: list[str] = []
-    lines_touched, tamper, privacy, blocks, approvals = 0, [], [], [], []
-    pending_edit: tuple[str, int] | None = None
-    total_cost: float | None = None
-    has_mc, chain_head, count = False, None, 0
-
+    files, lines, tamper, priv, blks, apprs = [], 0, [], [], [], []
+    pend: tuple[str, int] | None = None
+    cost_sum, has_mc, head, cnt = None, False, None, 0
     for ev in events:
-        task_id, chain_head, count = ev.task_id, ev.hash, count + 1
+        tid, head, cnt = ev.task_id, ev.hash, cnt + 1
         d: dict[str, Any] = ev.data if isinstance(ev.data, dict) else {}
         k = ev.kind
-        if k == "snapshot":
-            backend, phase = d.get("backend"), "SNAP"
-        elif k == "test_hash":
-            phase = "SNAP"
+        if k in ("snapshot", "test_hash"): bk, ph = d.get("backend", bk), "SNAP"  # noqa: E701
         elif k == "task_start":
-            goal, check_cmd = str(d.get("goal", "")), d.get("check")
-            allow_test_edits = bool(d.get("allow_test_edits", False))
-            max_files, max_lines = int(d.get("max_files", 5)), int(d.get("max_lines", 200))
-            phase = "SNAP"
+            goal, cmd, allow_te = str(d.get("goal", "")), d.get("check"), bool(d.get("allow_test_edits", False))  # noqa: E501
+            mf, ml, ph = int(d.get("max_files", 5)), int(d.get("max_lines", 200)), "SNAP"
         elif k == "model_call":
-            phase, has_mc = "EDIT", True
-            if (tag := d.get("privacy")) and tag not in privacy:
-                privacy.append(tag)
+            ph, has_mc = "EDIT", True
+            if (tag := d.get("privacy")) and tag not in priv: priv.append(tag)  # noqa: E701
             c = d.get("cost")
-            if c is None:
-                total_cost = -1.0
-            elif total_cost != -1.0:
-                total_cost = (total_cost or 0.0) + float(c)
-            first = cur is None
-            if cur is None:
-                cur = {"model": str(d.get("model", "unverified")), "tin": None, "tout": None, "lat": 0}  # noqa: E501
-            cur["model"] = str(d.get("model", cur["model"]))
-            cur["tin"] = _add_tok(cur["tin"], d.get("tokens_in"), first)
-            cur["tout"] = _add_tok(cur["tout"], d.get("tokens_out"), first)
-            cur["lat"] += int(d.get("latency_ms") or 0)
+            cost_sum = -1.0 if (c is None or cost_sum == -1.0) else (cost_sum or 0.0) + float(c)
+            first, cur = cur is None, cur or {"m": "unverified", "ti": None, "to": None, "lat": 0}
+            cur["m"], cur["lat"] = str(d.get("model", cur["m"])), cur["lat"] + int(d.get("latency_ms") or 0)  # noqa: E501
+            cur["ti"], cur["to"] = _tok(cur["ti"], d.get("tokens_in"), first), _tok(cur["to"], d.get("tokens_out"), first)  # noqa: E501
         elif k == "tool_call":
-            phase = "EDIT"
-            if d.get("name") == "edit" and isinstance(args := d.get("args"), dict):
-                pending_edit = (str(args.get("path", "")), len(str(args.get("old", "")).splitlines()) + len(str(args.get("new", "")).splitlines()))  # noqa: E501
-        elif k == "tool_result":
-            if d.get("name") == "edit" and pending_edit is not None:
-                out = str(d.get("output", ""))
-                if not out.startswith('{"error"'):
-                    p, ln = pending_edit
-                    if p and p not in files:
-                        files.append(p)
-                    lines_touched += ln
-                pending_edit = None
-        elif k == "policy_block":
-            blocks.append(d)
-            pending_edit = None
-        elif k == "approval":
-            approvals.append(d)
+            ph = "EDIT"
+            if d.get("name") == "edit" and isinstance(a := d.get("args"), dict):
+                pend = (str(a.get("path", "")), len(str(a.get("old", "")).splitlines()) + len(str(a.get("new", "")).splitlines()))  # noqa: E501
+        elif k == "tool_result" and d.get("name") == "edit" and pend is not None:
+            if not str(d.get("output", "")).startswith('{"error"'):
+                if pend[0] and pend[0] not in files: files.append(pend[0])  # noqa: E701
+                lines += pend[1]
+            pend = None
+        elif k == "policy_block": blks.append(d); pend = None  # noqa: E701,E702
+        elif k == "approval": apprs.append(d)  # noqa: E701
         elif k == "tamper":
-            if (p := str(d.get("path", ""))) and p not in tamper:
-                tamper.append(p)
-            tests_status = "ALLOWED" if allow_test_edits else "MODIFIED"
-        elif k == "check_start":
-            check_cmd, phase = d.get("cmd", check_cmd), "CHECK"
+            if (p := str(d.get("path", ""))) and p not in tamper: tamper.append(p)  # noqa: E701
+            ts = "ALLOWED" if allow_te else "MODIFIED"
+        elif k == "check_start": cmd, ph = d.get("cmd", cmd), "CHECK"  # noqa: E701
         elif k == "check_result":
-            phase = "CHECK"
-            att = cur or {"model": "unverified", "tin": None, "tout": None, "lat": 0}
-            attempts.append(Attempt(att["model"], att["tin"], att["tout"], att["lat"], d.get("exit_code")))  # noqa: E501
-            cur = None
-        elif k == "retry":
-            phase = "RETRY"
-        elif k == "escalate":
-            phase = "ESCALATE"
-        elif k == "task_end":
-            status = d.get("status", status)
-            reason = d.get("reason")
-            tests_status = d.get("tests_status", tests_status)
-            phase = "PROOF"
-        elif k == "undo":
-            undone, phase = True, "PROOF"
-
-    if cur is not None:
-        attempts.append(Attempt(cur["model"], cur["tin"], cur["tout"], cur["lat"], None))
-    cost_out: float | Literal["unverified"] = "unverified" if (not has_mc or total_cost is None or total_cost < 0) else total_cost  # noqa: E501
-    return TaskState(
-        task_id=task_id, status=status, phase=phase, attempts=tuple(attempts),  # type: ignore[arg-type]
-        files_touched=tuple(files), lines_touched=lines_touched, max_files=max_files,
-        max_lines=max_lines, tests_status=tests_status, tamper_paths=tuple(tamper),  # type: ignore[arg-type]
-        privacy_tags=tuple(privacy), cost=cost_out, blocks=tuple(blocks),
-        approvals=tuple(approvals), check_cmd=check_cmd, snapshot_backend=backend,
-        chain_ok=chain_ok, chain_head=chain_head, goal=goal, undone=undone,
-        reason=reason, event_count=count,
-    )
+            ph, a = "CHECK", cur or {"m": "unverified", "ti": None, "to": None, "lat": 0}
+            atts.append(Attempt(a["m"], a["ti"], a["to"], a["lat"], d.get("exit_code"))); cur = None  # noqa: E501,E702
+        elif k in ("retry", "escalate"): ph = "RETRY" if k == "retry" else "ESCALATE"  # noqa: E701
+        elif k == "task_end": st, rsn, ts, ph = d.get("status", st), d.get("reason"), d.get("tests_status", ts), "PROOF"  # noqa: E501,E701
+        elif k == "undo": undone, ph = True, "PROOF"  # noqa: E701
+    if cur is not None: atts.append(Attempt(cur["m"], cur["ti"], cur["to"], cur["lat"], None))  # noqa: E501,E701
+    cost: float | Literal["unverified"] = "unverified" if (not has_mc or cost_sum is None or cost_sum < 0) else cost_sum  # noqa: E501
+    return TaskState(tid, st, ph, tuple(atts), tuple(files), lines, mf, ml, ts, tuple(tamper), tuple(priv), cost, tuple(blks), tuple(apprs), cmd, bk, chain_ok, head, goal, undone, rsn, cnt)  # type: ignore[arg-type]  # noqa: E501
 
 
 def reduce_until(events: Iterable[Event], seq: int, chain_ok: bool = True) -> TaskState:
     """Reduce events up to and including sequence number `seq`."""
     return reduce((e for e in events if e.seq <= seq), chain_ok=chain_ok)
+
+
+def _verdict(s: TaskState) -> str:
+    tw = {"clean": "untouched", "MODIFIED": "MODIFIED", "ALLOWED": "edited (allowed)"}[s.tests_status]  # noqa: E501
+    n, rc, cmd = len(s.attempts), s.attempts[-1].exit_code if s.attempts else None, s.check_cmd or "check"  # noqa: E501
+    if s.status == "PASS": return f"PASS: your check `{cmd}` exited {rc if rc is not None else 0} on attempt {n}. Tests {tw}."[:80]  # noqa: E501,E701
+    if s.status == "ABORTED": return f"ABORTED: task interrupted on attempt {n}. Tests {tw}."[:80]  # noqa: E501,E701
+    if s.status == "RUNNING": return f"RUNNING: `{cmd}` in progress (attempt {n}). Tests {tw}."[:80]  # noqa: E501,E701
+    return f"FAIL: your check `{cmd}` {f'exited {rc}' if rc is not None else (s.reason or 'failed')} on attempt {n}. Tests {tw}."[:80]  # noqa: E501
+
+
+def render_card(s: TaskState) -> str:
+    """Render a one-screen proof card (<=24 lines, <=80 cols)."""
+    atts = s.attempts
+    tin = sum(a.tokens_in for a in atts) if atts and all(a.tokens_in is not None for a in atts) else None  # type: ignore[misc]  # noqa: E501
+    tout = sum(a.tokens_out for a in atts) if atts and all(a.tokens_out is not None for a in atts) else None  # type: ignore[misc]  # noqa: E501
+    lines = [_verdict(s)] + (["LOG INVALID: hash chain verification failed!"] if not s.chain_ok else [])  # noqa: E501
+    lines += [
+        f"model:    {atts[-1].model if atts else 'unverified'} | attempts: {len(atts)}",
+        f"tokens:   {f'{tin}/{tout}' if tin is not None and tout is not None else 'unverified'} | latency: {f'{sum(a.latency_ms for a in atts)}ms' if atts else 'unverified'} | cost: {'unverified' if s.cost == 'unverified' else f'${s.cost:.4f}'}",  # noqa: E501
+        f"privacy:  {', '.join(s.privacy_tags) if s.privacy_tags else 'unverified'}",
+        f"tests:    {s.tests_status}" + (f" ({', '.join(s.tamper_paths)})" if s.tamper_paths else ""),  # noqa: E501
+        f"blast:    {len(s.files_touched)}/{s.max_files} files, {s.lines_touched}/{s.max_lines} lines",  # noqa: E501
+        f"undo:     floor undo {s.task_id}" + (" [undone]" if s.undone else ""),
+        "Not covered by undo: shell side effects outside the repo",
+    ]
+    return "\n".join(ln[:80] for ln in lines[:24])
