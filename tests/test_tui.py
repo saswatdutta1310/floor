@@ -56,3 +56,26 @@ def test_tui_three_lanes_coach_and_small_terminal(tmp_path: Path) -> None:
             assert small_app.query_one("#workspace").styles.display == "none"
 
     asyncio.run(_run())
+
+
+def test_tui_scrub_and_live_tail(tmp_path: Path) -> None:
+    db_path, tid = _seed_db(tmp_path)
+
+    async def _run() -> None:
+        app = FloorApp(db_path, tmp_path)  # None -> tails latest task
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert app.state.phase == "PROOF"
+            await pilot.press("[")
+            assert app.state.phase == "CHECK" and app.state.status == "RUNNING"
+            await pilot.press("]")
+            assert app.state.phase == "PROOF" and app.state.status == "FAIL"
+
+            # Append an undo event and wait for 250ms poll
+            conn = connect(db_path)
+            append(conn, tid, "undo", {"backend": "copy", "snap_id": tid}, ts_ms=9)
+            conn.close()
+            await pilot.pause(0.35)
+            assert app.state.undone
+
+    asyncio.run(_run())

@@ -10,7 +10,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Resize
 from textual.widgets import Footer, Static
 
-from floor.card import TaskState, reduce, render_card
+from floor.card import TaskState, reduce, reduce_until, render_card
 from floor.db import Event, connect, iter_events, list_tasks, verify_chain
 
 _PHASES = ("SNAP", "EDIT", "CHECK", "RETRY", "ESCALATE", "PROOF")
@@ -60,13 +60,21 @@ class FloorApp(App[None]):
     #bottom { height: 11; border: solid $primary; padding: 0 1; }
     #too-small { display: none; content-align: center middle; height: 1fr; }
     """
-    BINDINGS = [("q", "quit", "Quit"), ("c", "toggle_coach", "Coach")]
+    BINDINGS = [
+        ("q", "quit", "Quit"),
+        ("c", "toggle_coach", "Coach"),
+        ("[", "scrub_back", "Back"),
+        ("]", "scrub_fwd", "Forward"),
+    ]
 
     def __init__(self, db_path: Path, root: Path, task_id: str | None = None) -> None:
         super().__init__()
         self.db_path, self.root, self.task_id = db_path, root, task_id
+        self._follow_latest = task_id is None
         self.events: list[Event] = []
         self.state: TaskState = reduce([])
+        self.scrub_seq: int | None = None
+        self.chain_ok: bool = True
 
     def compose(self) -> ComposeResult:
         yield Static("terminal too small (need 80x24)", id="too-small")
@@ -80,34 +88,56 @@ class FloorApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        self._load_events()
-        self._refresh_view()
+        self._poll()
+        self.set_interval(0.25, self._poll)
 
     def on_resize(self, event: Resize) -> None:
         small = event.size.width < 80 or event.size.height < 24
         self.query_one("#too-small").styles.display = "block" if small else "none"
         self.query_one("#workspace").styles.display = "none" if small else "block"
 
-    def _load_events(self) -> None:
+    def _poll(self) -> None:
         if not self.db_path.is_file():
-            self.events, self.state = [], reduce([])
             return
         conn = connect(self.db_path)
         try:
-            tid = self.task_id or (t[0].task_id if (t := list_tasks(conn)) else None)
+            tid = (t[0].task_id if (t := list_tasks(conn)) else None) if self._follow_latest else self.task_id  # noqa: E501
             if tid is None:
-                self.events, self.state = [], reduce([])
                 return
-            self.task_id = tid
-            self.events = list(iter_events(conn, tid))
-            self.state = reduce(self.events, verify_chain(conn, tid).ok)
+            evs = list(iter_events(conn, tid))
+            if tid != self.task_id or len(evs) != len(self.events):
+                self.task_id, self.events = tid, evs
+                self.chain_ok = verify_chain(conn, tid).ok
+                self._apply_state()
         finally:
             conn.close()
 
+    def _apply_state(self) -> None:
+        if self.scrub_seq is None:
+            self.state = reduce(self.events, self.chain_ok)
+        else:
+            self.state = reduce_until(self.events, self.scrub_seq, self.chain_ok)
+        self._refresh_view()
+
     def _refresh_view(self) -> None:
+        shown = [e for e in self.events if self.scrub_seq is None or e.seq <= self.scrub_seq]
         self.query_one("#left", Static).update(_left_text(self.state))
-        self.query_one("#center-body", Static).update(_center_text(self.events, self.state))
+        self.query_one("#center-body", Static).update(_center_text(shown, self.state))
         self.query_one("#bottom", Static).update(escape(render_card(self.state)))
+
+    def action_scrub_back(self) -> None:
+        if not self.events:
+            return
+        last = self.events[-1].seq
+        self.scrub_seq = max(0, (last if self.scrub_seq is None else self.scrub_seq) - 1)
+        self._apply_state()
+
+    def action_scrub_fwd(self) -> None:
+        if self.scrub_seq is None or not self.events:
+            return
+        nxt = self.scrub_seq + 1
+        self.scrub_seq = None if nxt >= self.events[-1].seq else nxt
+        self._apply_state()
 
     def action_toggle_coach(self) -> None:
         coach = self.query_one("#coach")
