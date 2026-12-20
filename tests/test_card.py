@@ -1,0 +1,82 @@
+"""Tests for event reducer, proof card, markdown receipt, and exports."""
+
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from floor.card import reduce, reduce_until
+from floor.db import Event
+
+
+def _ev(seq: int, kind: str, data: dict, task_id: str = "20260101-000000-abcd") -> Event:
+    return Event(task_id=task_id, seq=seq, ts_ms=1000 + seq, kind=kind, data=data,
+                 prev="0" * 64, hash=f"{seq:064x}")
+
+
+def test_reduce_empty_and_unknown_events() -> None:
+    s0 = reduce([])
+    assert s0.task_id == "" and s0.status == "RUNNING" and s0.cost == "unverified"
+    evs = [
+        _ev(0, "snapshot", {"backend": "copy", "snap_id": "x"}),
+        _ev(1, "future_unknown_kind", {"foo": "bar"}),
+        _ev(2, "task_start", {"goal": "fix", "check": "pytest -q"}),
+    ]
+    s = reduce(evs)
+    assert s.snapshot_backend == "copy"
+    assert s.check_cmd == "pytest -q"
+    assert s.phase == "SNAP"
+    with pytest.raises(FrozenInstanceError):
+        s.status = "PASS"  # type: ignore[misc]
+
+
+def test_reduce_attempts_cost_tamper_and_scrub() -> None:
+    evs = [
+        _ev(0, "snapshot", {"backend": "copy", "snap_id": "t1"}),
+        _ev(1, "task_start", {"goal": "fix bug", "check": "pytest -q", "allow_test_edits": False}),
+        _ev(2, "model_call", {"model": "qwen", "tokens_in": 100, "tokens_out": 50,
+                              "latency_ms": 200, "privacy": "local", "cost": 0.0}),
+        _ev(3, "tool_call", {"name": "edit", "args": {"path": "a.py", "old": "x", "new": "y\nz"}}),
+        _ev(4, "tool_result", {"name": "edit", "output": '{"ok": true, "path": "a.py"}'}),
+        _ev(5, "check_start", {"cmd": "pytest -q", "attempt": 1}),
+        _ev(6, "check_result", {"exit_code": 1, "duration_ms": 50, "timed_out": False, "tail": ""}),
+        _ev(7, "retry", {"attempt": 2, "model": "qwen", "reason": "CHECK_FAILED"}),
+        _ev(8, "model_call", {"model": "gpt", "tokens_in": None, "tokens_out": 20,
+                              "latency_ms": 300, "privacy": "code-sent-to-remote", "cost": None}),
+        _ev(9, "check_result", {"exit_code": 0, "duration_ms": 40, "timed_out": False, "tail": ""}),
+        _ev(10, "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean", "attempt": 2}),  # noqa: E501
+    ]
+    full = reduce(evs)
+    assert full.status == "PASS" and full.phase == "PROOF"
+    assert len(full.attempts) == 2
+    assert full.attempts[0].exit_code == 1 and full.attempts[0].tokens_in == 100
+    assert full.attempts[1].exit_code == 0 and full.attempts[1].tokens_in is None
+    assert full.cost == "unverified"
+    assert full.files_touched == ("a.py",) and full.lines_touched == 3
+    assert full.privacy_tags == ("local", "code-sent-to-remote")
+
+    mid = reduce_until(evs, 7)
+    assert mid.status == "RUNNING" and mid.phase == "RETRY"
+    assert len(mid.attempts) == 1 and mid.cost == 0.0
+
+
+def test_reduce_cost_sum_and_blocks_and_tamper() -> None:
+    evs = [
+        _ev(0, "task_start", {"goal": "g", "check": "pytest", "allow_test_edits": False}),
+        _ev(1, "model_call", {"model": "r1", "tokens_in": 10, "tokens_out": 10,
+                              "latency_ms": 10, "privacy": "code-sent-to-r", "cost": 0.002}),
+        _ev(2, "policy_block", {"name": "read", "reason": "denied"}),
+        _ev(3, "approval", {"kind": "escalate", "approved": True}),
+        _ev(4, "tamper", {"path": "tests/test_a.py"}),
+        _ev(5, "model_call", {"model": "r1", "tokens_in": 20, "tokens_out": 10,
+                              "latency_ms": 15, "privacy": "code-sent-to-r", "cost": 0.003}),
+        _ev(6, "check_result", {"exit_code": 1}),
+        _ev(7, "task_end", {"status": "FAIL", "reason": "TESTS_MODIFIED", "tests_status": "MODIFIED"}),  # noqa: E501
+    ]
+    s = reduce(evs, chain_ok=False)
+    assert s.cost == pytest.approx(0.005)
+    assert s.tests_status == "MODIFIED" and s.tamper_paths == ("tests/test_a.py",)
+    assert len(s.blocks) == 1 and len(s.approvals) == 1
+    assert not s.chain_ok
+    assert s.attempts[0].tokens_in == 30 and s.attempts[0].latency_ms == 25
