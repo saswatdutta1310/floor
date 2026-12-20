@@ -125,3 +125,70 @@ def test_render_md_and_exports() -> None:
     assert len(jl.splitlines()) == 4 and '"kind":"task_start"' in jl
     pl = plain_lines(evs)
     assert "[0] task_start" in pl and "[3] task_end" in pl
+
+
+def test_reduce_purity_determinism_and_monotonicity() -> None:
+    evs = [
+        _ev(0, "snapshot", {"backend": "copy", "snap_id": "s1"}),
+        _ev(1, "task_start", {"goal": "fix", "check": "pytest -q"}),
+        _ev(2, "model_call", {"model": "m1", "tokens_in": 10, "tokens_out": 5,
+                              "latency_ms": 20, "privacy": "local", "cost": 0.001}),
+        _ev(3, "tool_call", {"name": "edit", "args": {"path": "a.py", "old": "1", "new": "2"}}),
+        _ev(4, "tool_result", {"name": "edit", "output": '{"ok": true}'}),
+        _ev(5, "policy_block", {"name": "read", "reason": "denied"}),
+        _ev(6, "approval", {"kind": "escalate", "approved": True}),
+        _ev(7, "tamper", {"path": "tests/test_a.py"}),
+        _ev(8, "check_result", {"exit_code": 1}),
+        _ev(9, "model_call", {"model": "m2", "tokens_in": 20, "tokens_out": 10,
+                              "latency_ms": 30, "privacy": "remote", "cost": 0.002}),
+        _ev(10, "check_result", {"exit_code": 0}),
+        _ev(11, "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "MODIFIED"}),
+    ]
+    s1 = reduce(evs)
+    s2 = reduce(evs)
+    assert s1 == s2
+    assert reduce_until(evs, evs[-1].seq) == s1
+
+    prev = reduce_until(evs, -1)
+    assert prev.event_count == 0
+    for seq in range(len(evs)):
+        cur = reduce_until(evs, seq)
+        assert cur.event_count >= prev.event_count
+        assert len(cur.attempts) >= len(prev.attempts)
+        assert len(cur.files_touched) >= len(prev.files_touched)
+        assert cur.lines_touched >= prev.lines_touched
+        assert len(cur.blocks) >= len(prev.blocks)
+        assert len(cur.approvals) >= len(prev.approvals)
+        assert len(cur.tamper_paths) >= len(prev.tamper_paths)
+        assert len(cur.privacy_tags) >= len(prev.privacy_tags)
+        prev = cur
+
+
+def test_cost_unverified_when_any_attempt_lacks_price() -> None:
+    # First attempt lacks price, second has price -> still unverified
+    evs = [
+        _ev(0, "task_start", {"goal": "g", "check": "pytest -q"}),
+        _ev(1, "model_call", {"model": "m1", "tokens_in": 10, "tokens_out": 5,
+                              "latency_ms": 10, "privacy": "local", "cost": None}),
+        _ev(2, "check_result", {"exit_code": 1}),
+        _ev(3, "model_call", {"model": "m2", "tokens_in": 10, "tokens_out": 5,
+                              "latency_ms": 10, "privacy": "remote", "cost": 0.005}),
+        _ev(4, "check_result", {"exit_code": 0}),
+        _ev(5, "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean"}),
+    ]
+    st = reduce(evs)
+    assert st.cost == "unverified"
+    assert "cost: unverified" in render_card(st)
+
+
+def test_unknown_event_kind_with_non_dict_data_does_not_crash() -> None:
+    evs = [
+        _ev(0, "unknown_future_event", None),  # type: ignore[arg-type]
+        _ev(1, "another_unknown", ["list", "payload"]),  # type: ignore[arg-type]
+    ]
+    st = reduce(evs)
+    assert st.event_count == 2
+    assert st.status == "RUNNING"
+    assert "LOG INVALID" in render_card(reduce(evs, chain_ok=False))
+    assert "verified" not in render_md(reduce(evs, chain_ok=False)).lower()
+
