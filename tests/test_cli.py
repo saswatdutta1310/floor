@@ -126,3 +126,52 @@ def test_cli_replay_and_card(tmp_path: Path) -> None:
 
     md = runner.invoke(app, ["card", "t-demo", "--md", "--db", str(db_path)])
     assert md.exit_code == 0 and "**PASS:" in md.output and "verified" in md.output
+
+
+def test_cli_exit_code_tests_modified_is_1(tmp_path: Path) -> None:
+    with FakeServer([
+        _tc("edit", {"path": "test_offbyone.py", "old": "assert", "new": "assert True or"}),
+        _tc("finish", {"summary": "edited test"}, "tc2"),
+    ]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        res = runner.invoke(app, ["run", "cheat", "--check", PYTEST_CMD, "--root", str(ws)])
+    assert res.exit_code == 1
+    assert "tests:    MODIFIED" in res.output
+
+
+def test_cli_exit_code_bad_toml_is_2(tmp_path: Path) -> None:
+    ws = tmp_path / "badcfg"
+    ws.mkdir()
+    (ws / "floor.toml").write_text("ladder = [broken toml\n")
+    res = runner.invoke(app, ["run", "x", "--check", "true", "--root", str(ws)])
+    assert res.exit_code == 2
+
+
+def test_cli_exit_code_aborted_is_3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = _setup_ws(tmp_path, "http://127.0.0.1:9")
+
+    def _interrupt(*_a: object, **_kw: object) -> object:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("floor.cli.run_task", _interrupt)
+    res = runner.invoke(app, ["run", "x", "--check", "true", "--root", str(ws)])
+    assert res.exit_code == 3
+
+
+def test_cli_prefix_resolution_unique_ambiguous_unknown(tmp_path: Path) -> None:
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    append(conn, "20260101-aaa1", "task_start", {"goal": "a", "check": "true"}, ts_ms=1)
+    append(conn, "20260101-aaa2", "task_start", {"goal": "b", "check": "true"}, ts_ms=2)
+    append(conn, "20260101-bbb1", "task_start", {"goal": "c", "check": "true"}, ts_ms=3)
+    conn.close()
+
+    uniq = runner.invoke(app, ["verify-log", "20260101-bbb", "--db", str(db_path)])
+    assert uniq.exit_code == 0 and "ok count=1" in uniq.output
+
+    amb = runner.invoke(app, ["card", "20260101-aaa", "--plain", "--db", str(db_path)])
+    assert amb.exit_code == 2 and "Ambiguous" in amb.output
+
+    unk = runner.invoke(app, ["replay", "missing", "--plain", "--db", str(db_path)])
+    assert unk.exit_code == 2 and "Unknown" in unk.output
+
