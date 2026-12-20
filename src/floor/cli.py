@@ -13,7 +13,7 @@ from rich.table import Table
 
 from floor import __version__, policy, snapshot
 from floor.agent import run_task
-from floor.card import jsonl, reduce, render_card
+from floor.card import jsonl, plain_lines, reduce, render_card, render_md
 from floor.config import ConfigError, doctor, load_config
 from floor.db import connect, iter_events, list_tasks, verify_chain
 
@@ -47,8 +47,6 @@ def verify_log_cmd(task: str, db: Annotated[Path, typer.Option("--db")] = _DB) -
     finally: conn.close()  # noqa: E701
     typer.echo(f"ok count={res.count} head={res.head}" if res.ok else f"bad seq={res.bad_seq} reason={res.reason}")  # noqa: E501
     if not res.ok: raise typer.Exit(1)  # noqa: E701
-
-
 @app.command("run")
 def run_cmd(
     text: str, check: Annotated[str, typer.Option("--check")],
@@ -73,11 +71,9 @@ def run_cmd(
                             if ev.seq > seen["seq"]: typer.echo(jsonl([ev])); seen["seq"] = ev.seq  # noqa: E701,E702,E501
                 time.sleep(0.05)
         finally: rc.close()  # noqa: E701
-    th = threading.Thread(target=_stream, daemon=True) if as_jsonl else None
-    if th: th.start()  # noqa: E701
+    if th := (threading.Thread(target=_stream, daemon=True) if as_jsonl else None): th.start()  # noqa: E701,E501
     st = None
-    try:
-        v = run_task(conn, root, text, check, cfg, allow_test_edits=allow_test_edits, approve=policy.approve)  # noqa: E501
+    try: v = run_task(conn, root, text, check, cfg, allow_test_edits=allow_test_edits, approve=policy.approve)  # noqa: E701,E501
     except KeyboardInterrupt: raise typer.Exit(3) from None  # noqa: E701
     except snapshot.SnapshotError as exc: typer.echo(str(exc), err=True); raise typer.Exit(1) from None  # noqa: E701,E702,E501
     finally:
@@ -92,8 +88,6 @@ def run_cmd(
         conn.close()
     if not v.passed:
         raise typer.Exit(3 if (st and (st.reason == "ESCALATION_DECLINED" or st.status == "ABORTED")) else 1)  # noqa: E501
-
-
 @app.command("undo")
 def undo_cmd(task: str, root: Annotated[Path, typer.Option("--root")] = Path("."), db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
     """Restore workspace snapshot for a task."""
@@ -103,8 +97,6 @@ def undo_cmd(task: str, root: Annotated[Path, typer.Option("--root")] = Path("."
         typer.echo(f"{tid}: already undone" if ev is None else f"Restored {tid}")
     except snapshot.SnapshotError as exc: typer.echo(str(exc), err=True); raise typer.Exit(1) from None  # noqa: E701,E702,E501
     finally: conn.close()  # noqa: E701
-
-
 @app.command("history")
 def history_cmd(db: Annotated[Path, typer.Option("--db")] = _DB) -> None:
     """List recorded tasks."""
@@ -114,3 +106,20 @@ def history_cmd(db: Annotated[Path, typer.Option("--db")] = _DB) -> None:
             st = reduce(iter_events(conn, t.task_id))
             typer.echo(f"{t.task_id}  {st.status:<8}  {st.check_cmd or ''}  {st.goal}")
     finally: conn.close()  # noqa: E701
+@app.command("replay")
+def replay_cmd(task: str, plain: Annotated[bool, typer.Option("--plain")] = False, db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
+    """Replay recorded events for a task."""
+    conn = connect(db)
+    try: out = plain_lines(iter_events(conn, _resolve(conn, task)))  # noqa: E701
+    finally: conn.close()  # noqa: E701
+    typer.echo(out) if plain else Console().print(escape(out), highlight=False)  # noqa: E701
+@app.command("card")
+def card_cmd(task: str, md: Annotated[bool, typer.Option("--md")] = False, plain: Annotated[bool, typer.Option("--plain")] = False, db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
+    """Print the proof card or markdown receipt for a task."""
+    conn = connect(db)
+    try:
+        tid = _resolve(conn, task)
+        st = reduce(iter_events(conn, tid), verify_chain(conn, tid).ok)
+    finally: conn.close()  # noqa: E701
+    out = render_md(st) if md else render_card(st)
+    typer.echo(out) if (plain or md) else Console().print(escape(out), highlight=False)  # noqa: E701

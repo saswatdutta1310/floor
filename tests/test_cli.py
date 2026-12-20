@@ -106,3 +106,23 @@ def test_cli_prefix_ambiguous_and_unknown(tmp_path: Path) -> None:
 
     unk = runner.invoke(app, ["verify-log", "nope", "--db", str(db_path)])
     assert unk.exit_code == 2 and "Unknown" in unk.output
+
+
+def test_cli_replay_and_card(tmp_path: Path) -> None:
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    append(conn, "t-demo-1", "task_start", {"goal": "g", "check": "pytest -q"}, ts_ms=1)
+    append(conn, "t-demo-1", "model_call", {"model": "m", "tokens_in": 1, "tokens_out": 2,
+                                            "latency_ms": 3, "privacy": "local", "cost": 0.0}, ts_ms=2)  # noqa: E501
+    append(conn, "t-demo-1", "check_result", {"exit_code": 0}, ts_ms=3)
+    append(conn, "t-demo-1", "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean"}, ts_ms=4)  # noqa: E501
+    conn.close()
+
+    rep = runner.invoke(app, ["replay", "t-demo", "--plain", "--db", str(db_path)])
+    assert rep.exit_code == 0 and "[0] task_start" in rep.output and "[3] task_end" in rep.output
+
+    crd = runner.invoke(app, ["card", "t-demo", "--plain", "--db", str(db_path)])
+    assert crd.exit_code == 0 and "PASS: your check `pytest -q` exited 0" in crd.output
+
+    md = runner.invoke(app, ["card", "t-demo", "--md", "--db", str(db_path)])
+    assert md.exit_code == 0 and "**PASS:" in md.output and "verified" in md.output
