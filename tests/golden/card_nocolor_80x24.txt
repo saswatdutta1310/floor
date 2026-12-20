@@ -1,0 +1,8 @@
+FAIL: your check `pytest -q` जांच विफल: यह एक लंबा हिंदी स्पष्टीकरण है जो अस्सी 
+model:    qwen-7b | attempts: 1
+tokens:   120/45 | latency: 250ms | cost: $0.0000
+privacy:  local
+tests:    clean
+blast:    0/5 files, 0/200 lines
+undo:     floor undo 20260101-000000-gold
+Not covered by undo: shell side effects outside the repo

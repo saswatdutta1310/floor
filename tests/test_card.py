@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
+from typer.testing import CliRunner
 
 from floor.card import jsonl, plain_lines, reduce, reduce_until, render_card, render_md
-from floor.db import Event
+from floor.cli import app as cli_app
+from floor.db import Event, append, connect
 
 
 def _ev(seq: int, kind: str, data: dict, task_id: str = "20260101-000000-abcd") -> Event:
@@ -191,4 +195,54 @@ def test_unknown_event_kind_with_non_dict_data_does_not_crash() -> None:
     assert st.status == "RUNNING"
     assert "LOG INVALID" in render_card(reduce(evs, chain_ok=False))
     assert "verified" not in render_md(reduce(evs, chain_ok=False)).lower()
+
+
+def test_golden_replay_plain_and_card_nocolor_80x24(tmp_path: Path) -> None:
+    golden_dir = Path(__file__).parent / "golden"
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    tid = "20260101-000000-gold"
+    hi = "जांच विफल: यह एक लंबा हिंदी स्पष्टीकरण है जो अस्सी कॉलम से अधिक है"
+    bn = "প্রবেশ নিষেধ: এটি একটি বাংলা ব্যাখ্যা"
+    append(conn, tid, "task_start", {"goal": hi, "check": "pytest -q"}, ts_ms=1)
+    append(conn, tid, "model_call", {
+        "model": "qwen-7b", "tokens_in": 120, "tokens_out": 45,
+        "latency_ms": 250, "privacy": "local", "cost": 0.0,
+    }, ts_ms=2)
+    append(conn, tid, "policy_block", {"name": "read", "reason": bn}, ts_ms=3)
+    append(conn, tid, "check_result", {
+        "exit_code": None, "duration_ms": 100, "timed_out": True, "tail": "",
+    }, ts_ms=4)
+    append(conn, tid, "task_end", {
+        "status": "FAIL", "reason": hi, "tests_status": "clean",
+    }, ts_ms=5)
+    conn.close()
+
+    runner = CliRunner()
+    rep = runner.invoke(cli_app, ["replay", tid, "--plain", "--db", str(db_path)])
+    assert rep.exit_code == 0
+    assert rep.output == (golden_dir / "replay_plain.txt").read_text(encoding="utf-8")
+
+    crd = runner.invoke(
+        cli_app,
+        ["card", tid, "--db", str(db_path)],
+        env={"NO_COLOR": "1", "COLUMNS": "80", "LINES": "24"},
+    )
+    assert crd.exit_code == 0
+    assert "\x1b" not in crd.output
+    assert crd.output == (golden_dir / "card_nocolor_80x24.txt").read_text(encoding="utf-8")
+    lines = crd.output.splitlines()
+    assert len(lines) <= 24
+    assert all(cell_len(ln) <= 80 for ln in lines)
+
+    # Also verify Bengali explanation in card verdict stays within 80x24 under NO_COLOR
+    bn_long = "পরীক্ষা ব্যর্থ: এটি একটি খুব দীর্ঘ বাংলা ব্যাখ্যা যা আশি কলামের বেশি হতে পারে।"
+    bn_card = render_card(reduce([
+        _ev(0, "task_start", {"goal": bn_long, "check": "pytest -q"}),
+        _ev(1, "task_end", {"status": "FAIL", "reason": bn_long, "tests_status": "clean"}),
+    ]))
+    bn_lines = bn_card.splitlines()
+    assert len(bn_lines) <= 24
+    assert all(cell_len(ln) <= 80 for ln in bn_lines)
+
 
