@@ -1,13 +1,21 @@
 """Tests for coach diff explanation, structure validation, 3-question check, and Bhasha."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 from fake_server import FakeServer
 
 from floor.card import reduce
-from floor.coach import check_structure, explain, extract_tokens, normalize_digits
+from floor.coach import (
+    check_structure,
+    explain,
+    extract_tokens,
+    format_coach,
+    normalize_digits,
+    parse_questions,
+)
 from floor.config import Provider
 from floor.db import append, connect, iter_events
 from floor.providers import ChatClient
@@ -44,6 +52,12 @@ def test_explain_local_records_model_call(tmp_path: Path) -> None:
     with FakeServer([
         {"model": "m-local", "usage": {"prompt_tokens": 5, "completion_tokens": 4},
          "choices": [{"message": {"content": "Fixed `last_item` in src/offbyone.py line 3."}}]},
+        {"model": "m-local", "usage": {"prompt_tokens": 5, "completion_tokens": 10},
+         "choices": [{"message": {"content": json.dumps({"questions": [
+             {"q": "What does `last_item` return?", "a": "The last element."},
+             {"q": "Which file changed: src/offbyone.py?", "a": "Yes."},
+             {"q": "What does `items` index now?", "a": "len(items) - 1"},
+         ]})}}]},
     ]) as srv:
         prov = Provider(name="local", base_url=srv.url, model="m-local", local=True)
         res = explain(
@@ -68,6 +82,8 @@ def test_explain_remote_requires_approval_and_records_privacy(
     with FakeServer([
         {"model": "m-rem", "usage": {"prompt_tokens": 100, "completion_tokens": 50},
          "choices": [{"message": {"content": "Fixed `last_item` in src/offbyone.py."}}]},
+        {"model": "m-rem", "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+         "choices": [{"message": {"content": '{"questions":[]}'}}]},
     ]) as srv:
         prov = Provider(
             name="cloud", base_url=srv.url, model="m-rem", local=False,
@@ -83,9 +99,29 @@ def test_explain_remote_requires_approval_and_records_privacy(
             SAMPLE_DIFF, "en", ChatClient(prov), conn=conn, task_id="t2", approve=lambda _q: True
         )
         assert not approved.declined
-        assert len(srv.requests) == 1
+        assert len(srv.requests) == 2
 
     st = reduce(iter_events(conn, "t2"))
     assert st.privacy_tags == ("code-sent-to-cloud",)
     assert st.cost != "unverified" and st.cost > 0
     conn.close()
+
+
+def test_three_question_check_filters_ungrounded() -> None:
+    raw = json.dumps({"questions": [
+        {"q": "Why did `last_item` subtract 1?", "a": "To avoid IndexError."},
+        {"q": "What is the capital of France?", "a": "Paris."},
+        {"q": "Did `offbyone.py` change?", "a": "Yes."},
+    ]})
+    qs, note = parse_questions(raw, SAMPLE_DIFF)
+    assert len(qs) == 2
+    assert "2/3" in note and "unverified" in note.lower()
+    qs_bad, note_bad = parse_questions("not json", SAMPLE_DIFF)
+    assert qs_bad == () and "0/3" in note_bad
+    formatted = format_coach(
+        explain_res := __import__("floor.coach", fromlist=["CoachResult"]).CoachResult(
+            "summary", "en", "english · unverified", qs, note
+        )
+    )
+    assert explain_res.questions == qs
+    assert "unverified" in formatted.lower()
