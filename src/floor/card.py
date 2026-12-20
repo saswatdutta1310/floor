@@ -1,6 +1,7 @@
 """Pure event reducer, one-screen proof card, markdown receipt, and exports."""
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -41,9 +42,7 @@ def reduce(events: Iterable[Event], chain_ok: bool = True) -> TaskState:
         d: dict[str, Any] = ev.data if isinstance(ev.data, dict) else {}
         k = ev.kind
         if k in ("snapshot", "test_hash"): bk, ph = d.get("backend", bk), "SNAP"  # noqa: E701
-        elif k == "task_start":
-            goal, cmd, allow_te = str(d.get("goal", "")), d.get("check"), bool(d.get("allow_test_edits", False))  # noqa: E501
-            mf, ml, ph = int(d.get("max_files", 5)), int(d.get("max_lines", 200)), "SNAP"
+        elif k == "task_start": goal, cmd, allow_te, mf, ml, ph = str(d.get("goal", "")), d.get("check"), bool(d.get("allow_test_edits", False)), int(d.get("max_files", 5)), int(d.get("max_lines", 200)), "SNAP"  # noqa: E501,E701
         elif k == "model_call":
             ph, has_mc = "EDIT", True
             if (tag := d.get("privacy")) and tag not in priv: priv.append(tag)  # noqa: E701
@@ -76,13 +75,9 @@ def reduce(events: Iterable[Event], chain_ok: bool = True) -> TaskState:
     if cur is not None: atts.append(Attempt(cur["m"], cur["ti"], cur["to"], cur["lat"], None))  # noqa: E501,E701
     cost: float | Literal["unverified"] = "unverified" if (not has_mc or cost_sum is None or cost_sum < 0) else cost_sum  # noqa: E501
     return TaskState(tid, st, ph, tuple(atts), tuple(files), lines, mf, ml, ts, tuple(tamper), tuple(priv), cost, tuple(blks), tuple(apprs), cmd, bk, chain_ok, head, goal, undone, rsn, cnt)  # type: ignore[arg-type]  # noqa: E501
-
-
 def reduce_until(events: Iterable[Event], seq: int, chain_ok: bool = True) -> TaskState:
     """Reduce events up to and including sequence number `seq`."""
     return reduce((e for e in events if e.seq <= seq), chain_ok=chain_ok)
-
-
 def _verdict(s: TaskState) -> str:
     tw = {"clean": "untouched", "MODIFIED": "MODIFIED", "ALLOWED": "edited (allowed)"}[s.tests_status]  # noqa: E501
     n, rc, cmd = len(s.attempts), s.attempts[-1].exit_code if s.attempts else None, s.check_cmd or "check"  # noqa: E501
@@ -90,15 +85,12 @@ def _verdict(s: TaskState) -> str:
     if s.status == "ABORTED": return f"ABORTED: task interrupted on attempt {n}. Tests {tw}."[:80]  # noqa: E501,E701
     if s.status == "RUNNING": return f"RUNNING: `{cmd}` in progress (attempt {n}). Tests {tw}."[:80]  # noqa: E501,E701
     return f"FAIL: your check `{cmd}` {f'exited {rc}' if rc is not None else (s.reason or 'failed')} on attempt {n}. Tests {tw}."[:80]  # noqa: E501
-
-
 def render_card(s: TaskState) -> str:
     """Render a one-screen proof card (<=24 lines, <=80 cols)."""
     atts = s.attempts
     tin = sum(a.tokens_in for a in atts) if atts and all(a.tokens_in is not None for a in atts) else None  # type: ignore[misc]  # noqa: E501
     tout = sum(a.tokens_out for a in atts) if atts and all(a.tokens_out is not None for a in atts) else None  # type: ignore[misc]  # noqa: E501
-    lines = [_verdict(s)] + (["LOG INVALID: hash chain verification failed!"] if not s.chain_ok else [])  # noqa: E501
-    lines += [
+    lines = [_verdict(s)] + (["LOG INVALID: hash chain verification failed!"] if not s.chain_ok else []) + [  # noqa: E501
         f"model:    {atts[-1].model if atts else 'unverified'} | attempts: {len(atts)}",
         f"tokens:   {f'{tin}/{tout}' if tin is not None and tout is not None else 'unverified'} | latency: {f'{sum(a.latency_ms for a in atts)}ms' if atts else 'unverified'} | cost: {'unverified' if s.cost == 'unverified' else f'${s.cost:.4f}'}",  # noqa: E501
         f"privacy:  {', '.join(s.privacy_tags) if s.privacy_tags else 'unverified'}",
@@ -108,3 +100,20 @@ def render_card(s: TaskState) -> str:
         "Not covered by undo: shell side effects outside the repo",
     ]
     return "\n".join(ln[:80] for ln in lines[:24])
+def render_md(s: TaskState) -> str:
+    """Render a markdown PR receipt; never claims verified when chain_ok is False."""
+    atts, unk = s.attempts, ("unknown" if not s.chain_ok else "unverified")
+    rc = atts[-1].exit_code if atts and atts[-1].exit_code is not None else unk
+    return "\n".join([
+        f"**{_verdict(s)}**", f"- **Check:** `{s.check_cmd or 'none'}` (exit {rc})",
+        f"- **Attempts:** {len(atts)} | **Tests:** {s.tests_status}",
+        f"- **Model:** {atts[-1].model if atts else unk} | **Privacy:** {', '.join(s.privacy_tags) or unk}",  # noqa: E501
+        f"- **Undo:** `floor undo {s.task_id}`",
+        f"- **Chain:** {'verified' if s.chain_ok else 'LOG INVALID'} (`{(s.chain_head or 'none')[:12]}`)",  # noqa: E501
+    ])
+def jsonl(events: Iterable[Event]) -> str:
+    """Serialize events as JSON Lines."""
+    return "\n".join(json.dumps({"task_id": e.task_id, "seq": e.seq, "ts_ms": e.ts_ms, "kind": e.kind, "data": e.data, "prev": e.prev, "hash": e.hash}, separators=(",", ":")) for e in events)  # noqa: E501
+def plain_lines(events: Iterable[Event]) -> str:
+    """Format events as plain-text timeline lines."""
+    return "\n".join(f"[{e.seq}] {e.kind} {json.dumps(e.data, separators=(',', ':'))}" for e in events)  # noqa: E501

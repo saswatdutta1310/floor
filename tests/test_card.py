@@ -6,7 +6,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from floor.card import reduce, reduce_until, render_card
+from floor.card import jsonl, plain_lines, reduce, reduce_until, render_card, render_md
 from floor.db import Event
 
 
@@ -102,3 +102,26 @@ def test_render_card_bounds_unverified_and_invalid_chain() -> None:
     bad_card = render_card(reduce(evs, chain_ok=False))
     assert "LOG INVALID" in bad_card
     assert len(bad_card.splitlines()) <= 24
+
+
+def test_render_md_and_exports() -> None:
+    evs = [
+        _ev(0, "task_start", {"goal": "g", "check": "pytest -q"}),
+        _ev(1, "model_call", {"model": "m1", "tokens_in": 10, "tokens_out": 5,
+                              "latency_ms": 12, "privacy": "local", "cost": 0.0}),
+        _ev(2, "check_result", {"exit_code": 0}),
+        _ev(3, "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean"}),
+    ]
+    md = render_md(reduce(evs))
+    assert "PASS:" in md and "`pytest -q`" in md and "exit 0" in md
+    assert "m1" in md and "local" in md and "floor undo" in md
+    assert evs[-1].hash[:12] in md and "verified" in md
+
+    bad_md = render_md(reduce(evs, chain_ok=False))
+    assert "verified" not in bad_md.lower()
+    assert "LOG INVALID" in bad_md
+
+    jl = jsonl(evs)
+    assert len(jl.splitlines()) == 4 and '"kind":"task_start"' in jl
+    pl = plain_lines(evs)
+    assert "[0] task_start" in pl and "[3] task_end" in pl
