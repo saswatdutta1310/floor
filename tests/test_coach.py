@@ -125,3 +125,45 @@ def test_three_question_check_filters_ungrounded() -> None:
     )
     assert explain_res.questions == qs
     assert "unverified" in formatted.lower()
+
+
+def test_bhasha_translation_retry_and_fallback(tmp_path: Path) -> None:
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    append(conn, "tb", "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean"})
+    eng = "Changed `last_item` in src/offbyone.py at line 3."
+    hi_bad = "फ़ाइल बदली गई।"
+    hi_ok = "src/offbyone.py में `last_item` को लाइन ३ पर बदला।"
+    bn_ok = "src/offbyone.py এ `last_item` লাইন ৩ এ বদলানো হয়েছে।"
+    q_json = json.dumps({"questions": [{"q": "Why change `last_item`?", "a": "Fix index."}]})
+
+    with FakeServer([
+        {"model": "m", "choices": [{"message": {"content": eng}}]},
+        {"model": "m", "choices": [{"message": {"content": hi_bad}}]},
+        {"model": "m", "choices": [{"message": {"content": hi_ok}}]},
+        {"model": "m", "choices": [{"message": {"content": q_json}}]},
+        {"model": "m", "choices": [{"message": {"content": eng}}]},
+        {"model": "m", "choices": [{"message": {"content": hi_bad}}]},
+        {"model": "m", "choices": [{"message": {"content": hi_bad}}]},
+        {"model": "m", "choices": [{"message": {"content": q_json}}]},
+        {"model": "m", "choices": [{"message": {"content": eng}}]},
+        {"model": "m", "choices": [{"message": {"content": bn_ok}}]},
+        {"model": "m", "choices": [{"message": {"content": q_json}}]},
+    ]) as srv:
+        prov = Provider(name="local", base_url=srv.url, model="m", local=True)
+        # 1st attempt fails structure check -> retry succeeds with Devanagari digit
+        res_hi = explain(SAMPLE_DIFF, "hi", ChatClient(prov), conn=conn, task_id="tb")
+        assert res_hi.lang == "hi" and res_hi.text == hi_ok
+        assert res_hi.badge == "structure-checked · fluency unverified"
+        assert "verified" not in res_hi.badge.replace("unverified", "")
+
+        # Both attempts fail -> fallback to English
+        res_fail = explain(SAMPLE_DIFF, "hi", ChatClient(prov), conn=conn, task_id="tb")
+        assert res_fail.lang == "en" and res_fail.text == eng
+        assert res_fail.badge == "structure check failed: showing English"
+
+        # Bengali succeeds on first try
+        res_bn = explain(SAMPLE_DIFF, "bn", ChatClient(prov), conn=conn, task_id="tb")
+        assert res_bn.lang == "bn"
+        assert res_bn.badge == "structure-checked · fluency unverified"
+    conn.close()

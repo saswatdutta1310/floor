@@ -14,7 +14,7 @@ from typing import Any
 KINDS: frozenset[str] = frozenset({
     "task_start", "snapshot", "test_hash", "model_call", "tool_call", "tool_result",
     "policy_block", "approval", "check_start", "check_result", "retry", "escalate",
-    "finish_request", "tamper", "task_end", "undo",
+    "finish_request", "tamper", "task_end", "undo", "coach",
 })
 _GENESIS = "0" * 64
 _SCHEMA = """
