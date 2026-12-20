@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import os
+import sqlite3
 from pathlib import Path
 
 from rich.markup import escape
@@ -131,8 +132,9 @@ class FloorApp(App[None]):
     def _poll(self) -> None:
         if not self.db_path.is_file():
             return
-        conn = connect(self.db_path)
+        conn: sqlite3.Connection | None = None
         try:
+            conn = connect(self.db_path)
             tid = (t[0].task_id if (t := list_tasks(conn)) else None) if self._follow_latest else self.task_id  # noqa: E501
             if tid is None:
                 return
@@ -141,8 +143,11 @@ class FloorApp(App[None]):
                 self.task_id, self.events = tid, evs
                 self.chain_ok = verify_chain(conn, tid).ok
                 self._apply_state()
+        except sqlite3.OperationalError:
+            return
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def _apply_state(self) -> None:
         if self.scrub_seq is None:

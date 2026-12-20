@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
 
+import pytest
 from textual.widgets import Static
 from typer.testing import CliRunner
 
@@ -177,4 +179,29 @@ def test_tui_scrub_bounds_and_empty_db(tmp_path: Path) -> None:
             assert app.state.status == "FAIL"
 
     asyncio.run(_run_bounds())
+
+
+def test_tui_polling_survives_locked_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path, tid = _seed_db(tmp_path)
+    calls = {"n": 0}
+    real_connect = connect
+
+    def _flaky_connect(path: Path | str) -> sqlite3.Connection:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_connect(path)
+
+    monkeypatch.setattr("floor.tui.connect", _flaky_connect)
+
+    async def _run() -> None:
+        app = FloorApp(db_path, tmp_path, tid)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause(0.6)
+            assert calls["n"] >= 3
+            assert app.state.status == "FAIL"
+            assert app.state.task_id == tid
+
+    asyncio.run(_run())
+
 
