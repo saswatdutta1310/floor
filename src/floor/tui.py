@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import difflib
+import os
 from pathlib import Path
 
 from rich.markup import escape
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Resize
-from textual.widgets import Footer, Static
+from textual.screen import ModalScreen
+from textual.widgets import Button, Footer, Static
 
-from floor.card import TaskState, reduce, reduce_until, render_card
+from floor import snapshot
+from floor.card import TaskState, plain_lines, reduce, reduce_until, render_card
 from floor.db import Event, connect, iter_events, list_tasks, verify_chain
 
 _PHASES = ("SNAP", "EDIT", "CHECK", "RETRY", "ESCALATE", "PROOF")
@@ -49,6 +52,32 @@ def _center_text(events: list[Event], s: TaskState) -> str:
     return "\n".join(lines) or "[dim]No edits or barriers yet.[/]"
 
 
+class UndoModal(ModalScreen[bool]):
+    """Confirm modal before restoring a task snapshot."""
+
+    BINDINGS = [("y", "confirm", "Yes"), ("n", "cancel", "No"), ("escape", "cancel", "Cancel")]
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__()
+        self.task_id = task_id
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="modal-box"):
+            yield Static(f"Undo task {self.task_id}?")
+            with Horizontal():
+                yield Button("Undo", id="yes", variant="error")
+                yield Button("Cancel", id="no")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "yes")
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class FloorApp(App[None]):
     """Single-screen read-only TUI for floor."""
 
@@ -59,10 +88,13 @@ class FloorApp(App[None]):
     #coach { width: 28; border: solid $accent; padding: 1; display: none; }
     #bottom { height: 11; border: solid $primary; padding: 0 1; }
     #too-small { display: none; content-align: center middle; height: 1fr; }
+    UndoModal { align: center middle; }
+    #modal-box { width: 44; height: 9; border: solid $warning; background: $surface; padding: 1; }
     """
     BINDINGS = [
         ("q", "quit", "Quit"),
         ("c", "toggle_coach", "Coach"),
+        ("u", "undo", "Undo"),
         ("[", "scrub_back", "Back"),
         ("]", "scrub_fwd", "Forward"),
     ]
@@ -142,3 +174,43 @@ class FloorApp(App[None]):
     def action_toggle_coach(self) -> None:
         coach = self.query_one("#coach")
         coach.styles.display = "none" if coach.styles.display == "block" else "block"
+
+    def action_undo(self) -> None:
+        if self.state.status == "RUNNING" or not self.task_id:
+            return
+        self.push_screen(UndoModal(self.task_id), self._do_undo)
+
+    def _do_undo(self, confirmed: bool | None) -> None:
+        if not confirmed or not self.task_id or not self.db_path.is_file():
+            return
+        conn = connect(self.db_path)
+        try:
+            snapshot.undo(conn, self.root, self.task_id)
+        finally:
+            conn.close()
+        self._poll()
+
+
+def run_tui(
+    db_path: Path, root: Path, task_id: str | None = None, plain: bool = False
+) -> None:
+    """Launch the Textual TUI, or print plain output when --plain or NO_COLOR is set."""
+    if plain or os.environ.get("NO_COLOR"):
+        if not db_path.is_file():
+            print("No events database found.")
+            return
+        conn = connect(db_path)
+        try:
+            tid = task_id or (t[0].task_id if (t := list_tasks(conn)) else None)
+            if tid is None:
+                print("No tasks recorded.")
+                return
+            evs = list(iter_events(conn, tid))
+            st = reduce(evs, verify_chain(conn, tid).ok)
+        finally:
+            conn.close()
+        if evs:
+            print(plain_lines(evs))
+        print(render_card(st))
+        return
+    FloorApp(db_path, root, task_id).run()

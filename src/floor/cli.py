@@ -16,6 +16,7 @@ from floor.agent import run_task
 from floor.card import jsonl, plain_lines, reduce, render_card, render_md
 from floor.config import ConfigError, doctor, load_config
 from floor.db import connect, iter_events, list_tasks, verify_chain
+from floor.tui import run_tui
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 _DB = Path(".floor/events.db")
@@ -92,9 +93,7 @@ def run_cmd(
 def undo_cmd(task: str, root: Annotated[Path, typer.Option("--root")] = Path("."), db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
     """Restore workspace snapshot for a task."""
     conn = connect(db)
-    try:
-        ev = snapshot.undo(conn, root, tid := _resolve(conn, task))
-        typer.echo(f"{tid}: already undone" if ev is None else f"Restored {tid}")
+    try: ev = snapshot.undo(conn, root, tid := _resolve(conn, task)); typer.echo(f"{tid}: already undone" if ev is None else f"Restored {tid}")  # noqa: E501,E701,E702
     except snapshot.SnapshotError as exc: typer.echo(str(exc), err=True); raise typer.Exit(1) from None  # noqa: E701,E702,E501
     finally: conn.close()  # noqa: E701
 @app.command("history")
@@ -102,9 +101,7 @@ def history_cmd(db: Annotated[Path, typer.Option("--db")] = _DB) -> None:
     """List recorded tasks."""
     conn = connect(db)
     try:
-        for t in list_tasks(conn):
-            st = reduce(iter_events(conn, t.task_id))
-            typer.echo(f"{t.task_id}  {st.status:<8}  {st.check_cmd or ''}  {st.goal}")
+        for t in list_tasks(conn): st = reduce(iter_events(conn, t.task_id)); typer.echo(f"{t.task_id}  {st.status:<8}  {st.check_cmd or ''}  {st.goal}")  # noqa: E501,E701,E702
     finally: conn.close()  # noqa: E701
 @app.command("replay")
 def replay_cmd(task: str, plain: Annotated[bool, typer.Option("--plain")] = False, db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
@@ -117,9 +114,15 @@ def replay_cmd(task: str, plain: Annotated[bool, typer.Option("--plain")] = Fals
 def card_cmd(task: str, md: Annotated[bool, typer.Option("--md")] = False, plain: Annotated[bool, typer.Option("--plain")] = False, db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
     """Print the proof card or markdown receipt for a task."""
     conn = connect(db)
-    try:
-        tid = _resolve(conn, task)
-        st = reduce(iter_events(conn, tid), verify_chain(conn, tid).ok)
+    try: tid = _resolve(conn, task); st = reduce(iter_events(conn, tid), verify_chain(conn, tid).ok)  # noqa: E501,E701,E702
     finally: conn.close()  # noqa: E701
     out = render_md(st) if md else render_card(st)
     typer.echo(out) if (plain or md) else Console().print(escape(out), highlight=False)  # noqa: E701
+@app.command("ui")
+def ui_cmd(task: str | None = typer.Argument(None), plain: Annotated[bool, typer.Option("--plain")] = False, root: Annotated[Path, typer.Option("--root")] = Path("."), db: Annotated[Path | None, typer.Option("--db")] = None) -> None:  # noqa: E501
+    """Open the read-only live TUI (or --plain fallback)."""
+    db_path = db or (root / _DB)
+    conn = connect(db_path) if task is not None else None
+    try: tid = _resolve(conn, task) if (conn and task is not None) else None  # noqa: E701
+    finally: conn.close() if conn else None  # noqa: E701
+    run_tui(db_path, root, tid, plain=plain)

@@ -6,9 +6,12 @@ import asyncio
 from pathlib import Path
 
 from textual.widgets import Static
+from typer.testing import CliRunner
 
+from floor import snapshot
+from floor.cli import app as cli_app
 from floor.db import append, connect
-from floor.tui import FloorApp
+from floor.tui import FloorApp, UndoModal
 
 
 def _seed_db(tmp_path: Path) -> tuple[Path, str]:
@@ -79,3 +82,47 @@ def test_tui_scrub_and_live_tail(tmp_path: Path) -> None:
             assert app.state.undone
 
     asyncio.run(_run())
+
+
+def test_tui_undo_modal_disabled_when_running_and_plain_fallback(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    (tmp_path / "a.txt").write_text("orig\n")
+    db_path = tmp_path / ".floor" / "events.db"
+    conn = connect(db_path)
+    tid = "20260101-000000-u1"
+    snapshot.take_snapshot(conn, tmp_path, tid)
+    append(conn, tid, "task_start", {"goal": "g", "check": "true"}, ts_ms=10)
+    conn.close()
+    (tmp_path / "a.txt").write_text("changed\n")
+
+    async def _run() -> None:
+        app = FloorApp(db_path, tmp_path, tid)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert app.state.status == "RUNNING"
+            await pilot.press("u")
+            assert not isinstance(app.screen, UndoModal)
+
+            conn2 = connect(db_path)
+            append(conn2, tid, "task_end", {"status": "PASS", "reason": "PASS", "tests_status": "clean"}, ts_ms=11)  # noqa: E501
+            conn2.close()
+            await pilot.pause(0.35)
+            assert app.state.status == "PASS"
+
+            await pilot.press("u")
+            await pilot.pause()
+            assert isinstance(app.screen, UndoModal)
+            await pilot.press("y")
+            await pilot.pause()
+            assert app.state.undone
+            assert (tmp_path / "a.txt").read_text() == "orig\n"
+
+    asyncio.run(_run())
+
+    res = CliRunner().invoke(cli_app, ["ui", "--plain", "--root", str(tmp_path)])
+    assert res.exit_code == 0 and "[0] snapshot" in res.output and "PASS:" in res.output
+
+    monkeypatch.setenv("NO_COLOR", "1")  # type: ignore[attr-defined]
+    res2 = CliRunner().invoke(cli_app, ["ui", tid[:8], "--root", str(tmp_path)])
+    assert res2.exit_code == 0 and "[0] snapshot" in res2.output
