@@ -31,6 +31,8 @@ def extract_tokens(english: str) -> set[str]:
     n = normalize_digits(english)
     return {t for t in (*_BT_RE.findall(n), *_PATH_RE.findall(n), *_NUM_RE.findall(n)) if t}
 def check_structure(english: str, translation: str) -> bool:
+    if not translation.strip():
+        return False
     tr = normalize_digits(translation)
     return all(tok in tr for tok in extract_tokens(english))
 def extract_diff_refs(diff: str) -> set[str]:
@@ -79,13 +81,18 @@ def explain(diff: str, lang: str = "en", client: ChatClient | None = None, *, co
         if conn is not None and task_id is not None: db.append(conn, task_id, "approval", {"kind": "explain", "approved": ok})  # noqa: E501,E701
         if not ok: return CoachResult("Explanation declined.", lang, "declined", declined=True)  # noqa: E701
     eng = _call(client, _SYS_EN, diff or "(empty diff)", conn, task_id).text.strip()
-    text, out_lang, badge = eng, "en", "english · unverified"
-    if lang != "en":
+    text, out_lang, badge = eng, "en", "english · unverified" if eng else "empty explanation"
+    if lang != "en" and eng:
         sys_tr = _SYS_TR.format(lang=_LANG_NAMES.get(lang, lang))
         tr = _call(client, sys_tr, eng, conn, task_id).text.strip()
-        if not check_structure(eng, tr): tr = _call(client, sys_tr + " Keep all backticked tokens, paths, numbers.", eng, conn, task_id).text.strip()  # noqa: E501,E701
-        if check_structure(eng, tr): text, out_lang, badge = tr, lang, _BADGE_OK  # noqa: E701
-        else: badge = _BADGE_FAIL  # noqa: E701
+        if not tr or tr == eng or not check_structure(eng, tr):
+            tr = _call(client, sys_tr + " Keep all backticked tokens, paths, numbers.", eng, conn, task_id).text.strip()  # noqa: E501
+        if tr and tr != eng and check_structure(eng, tr):
+            text, out_lang, badge = tr, lang, _BADGE_OK
+        elif tr == eng:
+            badge = "not translated: showing English"
+        else:
+            badge = _BADGE_FAIL
     qs, q_note = parse_questions(_call(client, _SYS_Q, diff or "(empty diff)", conn, task_id).text, diff)  # noqa: E501
     res = CoachResult(text, out_lang, badge, qs, q_note)
     if conn is not None and task_id is not None: db.append(conn, task_id, "coach", {"lang": out_lang, "badge": badge, "text": text, "questions": [list(x) for x in qs], "q_note": q_note})  # noqa: E501,E701

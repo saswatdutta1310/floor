@@ -174,3 +174,40 @@ def test_bhasha_translation_retry_and_fallback(tmp_path: Path) -> None:
         assert res_bn.lang == "bn"
         assert res_bn.badge == "structure-checked · fluency unverified"
     conn.close()
+
+
+def test_bhasha_digits_identifiers_and_untranslated(tmp_path: Path) -> None:
+    eng = "Updated `last_item` in src/offbyone.py at line 3 by subtracting 1."
+    # Drops a number (missing 1) -> FAIL
+    assert not check_structure(eng, "src/offbyone.py में `last_item` को लाइन ३ पर बदला।")
+    # Converts digits to Devanagari / Bengali -> PASS after normalization
+    assert check_structure(eng, "src/offbyone.py में `last_item` को लाइन ३ पर १ घटाकर सुधारा।")
+    assert check_structure(eng, "src/offbyone.py এ `last_item` লাইন ৩ এ ১ কমিয়ে ঠিক করা হয়েছে।")
+    # Identifiers transliterated -> FAIL
+    assert not check_structure(eng, "src/offbyone.py में `लास्ट_आइटम` को लाइन ३ पर १ घटाकर सुधारा।")
+    # Path split across lines -> FAIL
+    assert not check_structure(eng, "src/\noffbyone.py में `last_item` को लाइन ३ पर १ घटाकर सुधारा।")
+    # Empty translation -> FAIL even when English has no tokens
+    assert not check_structure("Simple summary.", "")
+    assert not check_structure(eng, "   ")
+
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    q_json = json.dumps({"questions": [{"q": "Why change `last_item`?", "a": "Fix index."}]})
+    with FakeServer([
+        {"model": "m", "choices": [{"message": {"content": eng}}]},
+        {"model": "m", "choices": [{"message": {"content": eng}}]},
+        {"model": "m", "choices": [{"message": {"content": eng}}]},
+        {"model": "m", "choices": [{"message": {"content": q_json}}]},
+        {"model": "m", "choices": [{"message": {"content": ""}}]},
+        {"model": "m", "choices": [{"message": {"content": q_json}}]},
+    ]) as srv:
+        prov = Provider(name="local", base_url=srv.url, model="m", local=True)
+        res_same = explain(SAMPLE_DIFF, "hi", ChatClient(prov), conn=conn, task_id="tb2")
+        assert res_same.lang == "en"
+        assert res_same.badge == "not translated: showing English"
+
+        res_empty = explain(SAMPLE_DIFF, "hi", ChatClient(prov), conn=conn, task_id="tb3")
+        assert res_empty.text == ""
+        assert res_empty.badge == "empty explanation"
+    conn.close()
