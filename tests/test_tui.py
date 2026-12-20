@@ -126,3 +126,55 @@ def test_tui_undo_modal_disabled_when_running_and_plain_fallback(
     monkeypatch.setenv("NO_COLOR", "1")  # type: ignore[attr-defined]
     res2 = CliRunner().invoke(cli_app, ["ui", tid[:8], "--root", str(tmp_path)])
     assert res2.exit_code == 0 and "[0] snapshot" in res2.output
+
+
+def test_tui_scrub_bounds_and_empty_db(tmp_path: Path) -> None:
+    # Missing DB and empty DB must not crash
+    empty_db = tmp_path / ".floor" / "empty.db"
+    conn = connect(empty_db)
+    conn.close()
+
+    async def _run_empty() -> None:
+        for dbp in (tmp_path / ".floor" / "missing.db", empty_db):
+            app = FloorApp(dbp, tmp_path)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                await pilot.press("[")
+                await pilot.press("]")
+                await pilot.press("u")
+                await pilot.press("c")
+                assert app.events == []
+                assert app.scrub_seq is None
+                assert not isinstance(app.screen, UndoModal)
+
+    asyncio.run(_run_empty())
+
+    # Scrub bounds at both ends + undo guard when scrubbed to RUNNING
+    db_path, tid = _seed_db(tmp_path)
+
+    async def _run_bounds() -> None:
+        app = FloorApp(db_path, tmp_path, tid)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            # ] at live tail is a no-op
+            await pilot.press("]")
+            assert app.scrub_seq is None
+
+            # Press [ past seq 0 -> clamps at 0
+            for _ in range(len(app.events) + 3):
+                await pilot.press("[")
+            assert app.scrub_seq == 0
+            assert app.state.status == "RUNNING"
+
+            # Undo is disabled while scrubbed state is RUNNING
+            await pilot.press("u")
+            assert not isinstance(app.screen, UndoModal)
+
+            # Press ] past end -> returns to live tail (None)
+            for _ in range(len(app.events) + 3):
+                await pilot.press("]")
+            assert app.scrub_seq is None
+            assert app.state.status == "FAIL"
+
+    asyncio.run(_run_bounds())
+
