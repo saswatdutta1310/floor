@@ -44,13 +44,15 @@ def reduce(events: Iterable[Event], chain_ok: bool = True) -> TaskState:
         if k in ("snapshot", "test_hash"): bk, ph = d.get("backend", bk), "SNAP"  # noqa: E701
         elif k == "task_start": goal, cmd, allow_te, mf, ml, ph = str(d.get("goal", "")), d.get("check"), bool(d.get("allow_test_edits", False)), int(d.get("max_files", 5)), int(d.get("max_lines", 200)), "SNAP"  # noqa: E501,E701
         elif k == "model_call":
-            ph, has_mc = "EDIT", True
+            has_mc = True
             if (tag := d.get("privacy")) and tag not in priv: priv.append(tag)  # noqa: E701
             c = d.get("cost")
             cost_sum = -1.0 if (c is None or cost_sum == -1.0) else (cost_sum or 0.0) + float(c)
-            first, cur = cur is None, cur or {"m": "unverified", "ti": None, "to": None, "lat": 0}
-            cur["m"], cur["lat"] = str(d.get("model", cur["m"])), cur["lat"] + int(d.get("latency_ms") or 0)  # noqa: E501
-            cur["ti"], cur["to"] = _tok(cur["ti"], d.get("tokens_in"), first), _tok(cur["to"], d.get("tokens_out"), first)  # noqa: E501
+            if d.get("role") != "coach":
+                ph = "EDIT"
+                first, cur = cur is None, cur or {"m": "unverified", "ti": None, "to": None, "lat": 0}  # noqa: E501
+                cur["m"], cur["lat"] = str(d.get("model", cur["m"])), cur["lat"] + int(d.get("latency_ms") or 0)  # noqa: E501
+                cur["ti"], cur["to"] = _tok(cur["ti"], d.get("tokens_in"), first), _tok(cur["to"], d.get("tokens_out"), first)  # noqa: E501
         elif k == "tool_call":
             ph = "EDIT"
             if d.get("name") == "edit" and isinstance(a := d.get("args"), dict):
