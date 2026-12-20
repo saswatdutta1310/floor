@@ -11,11 +11,12 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from floor import __version__, policy, snapshot
+from floor import __version__, coach, policy, snapshot
 from floor.agent import run_task
 from floor.card import jsonl, plain_lines, reduce, render_card, render_md
 from floor.config import ConfigError, doctor, load_config
 from floor.db import connect, iter_events, list_tasks, verify_chain
+from floor.providers import ChatClient, Ladder
 from floor.tui import run_tui
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
@@ -54,6 +55,8 @@ def run_cmd(
     allow_test_edits: Annotated[bool, typer.Option("--allow-test-edits")] = False,
     plain: Annotated[bool, typer.Option("--plain")] = False,
     as_jsonl: Annotated[bool, typer.Option("--jsonl")] = False,
+    explain: Annotated[bool, typer.Option("--explain")] = False,
+    lang: Annotated[str | None, typer.Option("--lang")] = None,
     root: Annotated[Path, typer.Option("--root")] = Path("."),
 ) -> None:
     """Run an agent task with snapshot, verification, and proof card."""
@@ -80,12 +83,18 @@ def run_cmd(
     finally:
         if th: stop.set(); th.join(timeout=1.0)  # noqa: E701,E702
         if new_ids := [t.task_id for t in list_tasks(conn) if t.task_id not in before]:
-            evs = list(iter_events(conn, new_ids[0]))
-            st = reduce(evs, verify_chain(conn, new_ids[0]).ok)
+            tid = new_ids[0]
+            evs, coach_res = list(iter_events(conn, tid)), None
+            if explain and not as_jsonl:
+                coach_res = coach.explain(coach.diff_from_events(evs), lang or cfg.language.explain, ChatClient(Ladder(cfg).current()), conn=conn, task_id=tid, approve=policy.approve)  # noqa: E501
+                evs = list(iter_events(conn, tid))
+            st = reduce(evs, verify_chain(conn, tid).ok)
             if as_jsonl:
                 for ev in evs:
                     if ev.seq > seen["seq"]: typer.echo(jsonl([ev]))  # noqa: E701
-            else: typer.echo(render_card(st))  # noqa: E701
+            else:
+                typer.echo(render_card(st))
+                if coach_res is not None: typer.echo(coach.format_coach(coach_res))  # noqa: E701
         conn.close()
     if not v.passed:
         raise typer.Exit(3 if (st and (st.reason == "ESCALATION_DECLINED" or st.status == "ABORTED")) else 1)  # noqa: E501
@@ -111,12 +120,31 @@ def replay_cmd(task: str, plain: Annotated[bool, typer.Option("--plain")] = Fals
     finally: conn.close()  # noqa: E701
     typer.echo(out) if plain else Console().print(escape(out), highlight=False)  # noqa: E701
 @app.command("card")
-def card_cmd(task: str, md: Annotated[bool, typer.Option("--md")] = False, plain: Annotated[bool, typer.Option("--plain")] = False, db: Annotated[Path, typer.Option("--db")] = _DB) -> None:  # noqa: E501
+def card_cmd(
+    task: str, md: Annotated[bool, typer.Option("--md")] = False,
+    plain: Annotated[bool, typer.Option("--plain")] = False,
+    explain: Annotated[bool, typer.Option("--explain")] = False,
+    lang: Annotated[str | None, typer.Option("--lang")] = None,
+    root: Annotated[Path, typer.Option("--root")] = Path("."),
+    db: Annotated[Path, typer.Option("--db")] = _DB,
+) -> None:
     """Print the proof card or markdown receipt for a task."""
-    conn = connect(db)
-    try: tid = _resolve(conn, task); st = reduce(iter_events(conn, tid), verify_chain(conn, tid).ok)  # noqa: E501,E701,E702
+    cfg = None
+    if explain:
+        cfg_root = db.parent.parent if (root == Path(".") and not (root / "floor.toml").is_file() and (db.parent.parent / "floor.toml").is_file()) else root  # noqa: E501
+        try: cfg = load_config(cfg_root)  # noqa: E701
+        except ConfigError as exc: typer.echo(str(exc), err=True); raise typer.Exit(2) from None  # noqa: E701,E702
+    conn, coach_res = connect(db), None
+    try:
+        tid = _resolve(conn, task)
+        evs = list(iter_events(conn, tid))
+        if explain and cfg is not None:
+            coach_res = coach.explain(coach.diff_from_events(evs), lang or cfg.language.explain, ChatClient(Ladder(cfg).current()), conn=conn, task_id=tid, approve=policy.approve)  # noqa: E501
+            evs = list(iter_events(conn, tid))
+        st = reduce(evs, verify_chain(conn, tid).ok)
     finally: conn.close()  # noqa: E701
     out = render_md(st) if md else render_card(st)
+    if coach_res is not None: out = f"{out}\n{coach.format_coach(coach_res)}"  # noqa: E701
     typer.echo(out) if (plain or md) else Console().print(escape(out), highlight=False)  # noqa: E701
 @app.command("ui")
 def ui_cmd(task: str | None = typer.Argument(None), plain: Annotated[bool, typer.Option("--plain")] = False, root: Annotated[Path, typer.Option("--root")] = Path("."), db: Annotated[Path | None, typer.Option("--db")] = None) -> None:  # noqa: E501

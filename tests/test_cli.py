@@ -175,3 +175,33 @@ def test_cli_prefix_resolution_unique_ambiguous_unknown(tmp_path: Path) -> None:
     unk = runner.invoke(app, ["replay", "missing", "--plain", "--db", str(db_path)])
     assert unk.exit_code == 2 and "Unknown" in unk.output
 
+
+def test_cli_run_and_card_explain_lang(tmp_path: Path) -> None:
+    q_json = json.dumps({"questions": [{"q": "Why edit `offbyone.py`?", "a": "Fix index."}]})
+    with FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "fixed"}, "tc2"),
+        {"model": "m-test", "choices": [{"message": {"content": "Fixed `offbyone.py` line 1."}}]},
+        {"model": "m-test", "choices": [{"message": {"content": "`offbyone.py` लाइन १ ठीक की।"}}]},
+        {"model": "m-test", "choices": [{"message": {"content": q_json}}]},
+        {"model": "m-test", "choices": [{"message": {"content": "Fixed `offbyone.py` line 1."}}]},
+        {"model": "m-test", "choices": [{"message": {"content": q_json}}]},
+    ]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        res = runner.invoke(app, [
+            "run", "fix", "--check", PYTEST_CMD, "--explain", "--lang", "hi", "--root", str(ws),
+        ])
+        assert res.exit_code == 0
+        assert "structure-checked · fluency unverified" in res.output
+        assert "offbyone.py" in res.output
+        assert "unverified" in res.output.lower()
+
+        hist = runner.invoke(app, ["history", "--db", str(ws / ".floor" / "events.db")])
+        tid = hist.output.strip().splitlines()[0].split()[0]
+        card = runner.invoke(app, [
+            "card", tid, "--explain", "--lang", "en", "--plain",
+            "--db", str(ws / ".floor" / "events.db"),
+        ])
+        assert card.exit_code == 0
+        assert "Coach [english · unverified]:" in card.output
+
