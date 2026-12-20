@@ -53,6 +53,26 @@ def _center_text(events: list[Event], s: TaskState) -> str:
     return "\n".join(lines) or "[dim]No edits or barriers yet.[/]"
 
 
+def _coach_text(events: list[Event], s: TaskState) -> str:
+    coach_ev = next((e for e in reversed(events) if e.kind == "coach"), None)
+    if coach_ev is None or not isinstance(coach_ev.data, dict):
+        tid = s.task_id or "<task>"
+        files = f"\n\nFiles: {escape(', '.join(s.files_touched))}" if s.files_touched else ""
+        return (
+            "[bold]Coach[/]\nNo explanation recorded.\n\n"
+            f"Run with --explain or:\nfloor card {escape(tid)} --explain{files}"
+        )
+    d = coach_ev.data
+    lines = [f"[bold]Coach[/] [{escape(str(d.get('badge', 'unverified')))}]", "", escape(str(d.get("text", "")))]  # noqa: E501
+    qs, note = d.get("questions") or [], str(d.get("q_note", ""))
+    if note or qs:
+        lines.extend(["", "[bold]3-question check (unverified)[/]", escape(note)])
+        for i, item in enumerate(qs, 1):
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                lines.append(f"{i}. Q: {escape(str(item[0]))}\n   A: {escape(str(item[1]))}")
+    return "\n".join(lines)
+
+
 class UndoModal(ModalScreen[bool]):
     """Confirm modal before restoring a task snapshot."""
 
@@ -116,7 +136,7 @@ class FloorApp(App[None]):
                 yield Static(id="left")
                 with VerticalScroll(id="center"):
                     yield Static(id="center-body")
-                yield Static("Coach (coming in Task 6)", id="coach")
+                yield Static(id="coach")
             yield Static(id="bottom")
         yield Footer()
 
@@ -160,6 +180,7 @@ class FloorApp(App[None]):
         shown = [e for e in self.events if self.scrub_seq is None or e.seq <= self.scrub_seq]
         self.query_one("#left", Static).update(_left_text(self.state))
         self.query_one("#center-body", Static).update(_center_text(shown, self.state))
+        self.query_one("#coach", Static).update(_coach_text(shown, self.state))
         self.query_one("#bottom", Static).update(escape(render_card(self.state)))
 
     def action_scrub_back(self) -> None:
