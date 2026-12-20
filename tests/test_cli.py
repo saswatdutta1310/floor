@@ -1,0 +1,108 @@
+"""Tests for floor CLI commands, exit codes, streaming, and task prefix resolution."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+from fake_server import FakeServer
+from typer.testing import CliRunner
+
+from floor.cli import app
+from floor.db import append, connect
+
+FIXTURE = Path(__file__).parent / "fixtures" / "offbyone"
+PYTEST_CMD = f"{sys.executable} -B -m pytest -q"
+runner = CliRunner()
+
+
+def _tc(name: str, args: dict, tc_id: str = "tc1") -> dict:
+    return {
+        "model": "m-test",
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        "choices": [{"message": {"content": None, "tool_calls": [
+            {"id": tc_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}  # noqa: E501
+        ]}}],
+    }
+
+
+def _setup_ws(tmp_path: Path, url: str) -> Path:
+    ws = tmp_path / "ws"
+    shutil.copytree(FIXTURE, ws, ignore=shutil.ignore_patterns("__pycache__"))
+    (ws / "floor.toml").write_text(
+        f'ladder = ["local"]\n[[providers]]\nname = "local"\n'
+        f'base_url = "{url}"\nmodel = "m-test"\nlocal = true\n'
+    )
+    return ws
+
+
+def test_cli_run_pass_history_and_undo(tmp_path: Path) -> None:
+    with FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "fixed"}, "tc2"),
+    ]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        res = runner.invoke(app, ["run", "fix bug", "--check", PYTEST_CMD, "--root", str(ws)])
+    assert res.exit_code == 0
+    assert "PASS: your check" in res.output
+    assert "Not covered by undo: shell side effects outside the repo" in res.output
+
+    hist = runner.invoke(app, ["history", "--db", str(ws / ".floor" / "events.db")])
+    assert hist.exit_code == 0
+    tid = hist.output.strip().splitlines()[0].split()[0]
+
+    # Prefix undo works
+    u1 = runner.invoke(app, ["undo", tid[:8], "--root", str(ws), "--db", str(ws / ".floor" / "events.db")])  # noqa: E501
+    assert u1.exit_code == 0 and "Restored" in u1.output
+    assert "items[len(items)]" in (ws / "offbyone.py").read_text()
+    u2 = runner.invoke(app, ["undo", tid[:8], "--root", str(ws), "--db", str(ws / ".floor" / "events.db")])  # noqa: E501
+    assert u2.exit_code == 0 and "already undone" in u2.output
+
+
+def test_cli_run_jsonl_and_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Missing config -> exit 2
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "nohome")
+    bad_cfg = runner.invoke(app, ["run", "x", "--check", "true", "--root", str(tmp_path)])
+    assert bad_cfg.exit_code == 2
+
+    # Failing check -> exit 1 and --jsonl outputs valid JSON lines
+    with FakeServer([_tc("finish", {"summary": "no edit"}), _tc("finish", {"summary": "still no"})]) as srv:  # noqa: E501
+        ws = _setup_ws(tmp_path, srv.url)
+        res = runner.invoke(app, ["run", "fix", "--check", PYTEST_CMD, "--jsonl", "--root", str(ws)])  # noqa: E501
+    assert res.exit_code == 1
+    lines = [json.loads(ln) for ln in res.output.strip().splitlines()]
+    assert any(ev["kind"] == "task_start" for ev in lines)
+    assert lines[-1]["kind"] == "task_end"
+
+
+def test_cli_run_escalation_declined_exit_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with FakeServer([_tc("finish", {"summary": "1"}), _tc("finish", {"summary": "2"})]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        (ws / "floor.toml").write_text(
+            f'ladder = ["local", "remote"]\n'
+            f'[[providers]]\nname = "local"\nbase_url = "{srv.url}"\nmodel = "m1"\nlocal = true\n'
+            f'[[providers]]\nname = "remote"\nbase_url = "{srv.url}"\nmodel = "m2"\nlocal = false\napi_key_env = "K"\n'  # noqa: E501
+        )
+        monkeypatch.setenv("K", "secret")
+        monkeypatch.setattr("floor.policy.approve", lambda _q: False)
+        res = runner.invoke(app, ["run", "fix", "--check", PYTEST_CMD, "--root", str(ws)])
+    assert res.exit_code == 3
+
+
+def test_cli_prefix_ambiguous_and_unknown(tmp_path: Path) -> None:
+    db_path = tmp_path / "events.db"
+    conn = connect(db_path)
+    append(conn, "20260101-abc1", "task_start", {"goal": "a"}, ts_ms=1)
+    append(conn, "20260101-abc2", "task_start", {"goal": "b"}, ts_ms=2)
+    conn.close()
+
+    amb = runner.invoke(app, ["verify-log", "20260101-abc", "--db", str(db_path)])
+    assert amb.exit_code == 2 and "Ambiguous" in amb.output
+
+    unk = runner.invoke(app, ["verify-log", "nope", "--db", str(db_path)])
+    assert unk.exit_code == 2 and "Unknown" in unk.output
