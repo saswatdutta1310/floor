@@ -118,6 +118,13 @@ def test_three_question_check_filters_ungrounded() -> None:
     assert "2/3" in note and "unverified" in note.lower()
     qs_bad, note_bad = parse_questions("not json", SAMPLE_DIFF)
     assert qs_bad == () and "0/3" in note_bad
+    qs_wrong_type, note_wrong = parse_questions('{"questions": "nope"}', SAMPLE_DIFF)
+    assert qs_wrong_type == () and "0/3" in note_wrong
+    qs_one, note_one = parse_questions(
+        json.dumps({"questions": [{"q": "Why change `last_item`?", "a": "Off-by-one."}]}),
+        SAMPLE_DIFF,
+    )
+    assert len(qs_one) == 1 and "1/3" in note_one
     formatted = format_coach(
         explain_res := __import__("floor.coach", fromlist=["CoachResult"]).CoachResult(
             "summary", "en", "english · unverified", qs, note
