@@ -219,8 +219,11 @@ def test_run_check_kills_grandchildren_handles_crlf_and_pytest_exit5(tmp_path: P
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
-        stat = Path(f"/proc/{pid}/stat")
-        return stat.exists() and stat.read_text().split()[2] == "Z"
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return True  # reaped between the signal probe and the stat read
+        return stat.split()[2] == "Z"
 
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and not _is_dead(gc_pid):
