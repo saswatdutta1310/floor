@@ -123,7 +123,7 @@ def replay_cmd(task: str, plain: Annotated[bool, typer.Option("--plain")] = Fals
     typer.echo(out) if plain else Console().print(escape(out), highlight=False)  # noqa: E701
 @app.command("card")
 def card_cmd(
-    task: str, md: Annotated[bool, typer.Option("--md")] = False,
+    task: str, md: Annotated[bool, typer.Option("--md", "--receipt")] = False,
     plain: Annotated[bool, typer.Option("--plain")] = False,
     explain: Annotated[bool, typer.Option("--explain")] = False,
     lang: Annotated[str | None, typer.Option("--lang")] = None,

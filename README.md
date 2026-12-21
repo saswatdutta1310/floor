@@ -62,12 +62,12 @@ PR receipt (`floor card <run_id> --receipt`):
 
 - **Path policy**: writes are restricted to paths matching `allow_write`; `.git`, `.floor`, virtualenvs, and secret files are excluded.
 - **Approval**: non-local providers and sensitive actions require explicit interactive `approve()` before data leaves the machine, and the privacy tag is recorded on the card.
-- **Hash-chained log**: every `model_call`, tool call, and check result is appended to `.floor/floor.db` with a SHA-256 chain.
+- **Hash-chained log**: every `model_call`, tool call, and check result is appended to `.floor/events.db` with a SHA-256 chain.
 - **Snapshots & undo**: pre-run file state is snapshotted so `floor undo <run_id>` can restore modified files.
 
 ## Limits
 
-- Log is tamper-evident, not tamper-proof (a user with write access to `.floor/floor.db` can rewrite the whole chain).
+- Log is tamper-evident, not tamper-proof (a user with write access to `.floor/events.db` can rewrite the whole chain).
 - Not a sandbox: the configured check command runs repo code directly on your machine.
 - Undo excludes `.git`, `.floor`, virtualenvs, and secrets.
 - Windows approval fails closed (non-TTY or unsupported approval prompts deny by default).

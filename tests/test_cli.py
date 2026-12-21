@@ -127,6 +127,9 @@ def test_cli_replay_and_card(tmp_path: Path) -> None:
     md = runner.invoke(app, ["card", "t-demo", "--md", "--db", str(db_path)])
     assert md.exit_code == 0 and "**PASS:" in md.output and "verified" in md.output
 
+    rcpt = runner.invoke(app, ["card", "t-demo", "--receipt", "--db", str(db_path)])
+    assert rcpt.exit_code == 0 and rcpt.output == md.output
+
 
 def test_cli_run_check_from_config(tmp_path: Path) -> None:
     with FakeServer([
