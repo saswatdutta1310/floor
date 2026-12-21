@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "floor-agent"
 version = "0.1.0"
-description = "A CLI agent harness"
+description = "A local-first coding agent with a hash-chained, verifiable proof of what it did"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
@@ -15,6 +15,9 @@ dependencies = [
     "pydantic>=2.14.4",
     "textual>=8.2.8",
 ]
+
+[project.urls]
+Repository = "https://github.com/saswatdutta1310/floor"
 
 [project.optional-dependencies]
 dev = [

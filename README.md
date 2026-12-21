@@ -34,6 +34,8 @@ floor run --explain --lang hi "fix the off-by-one bug in paginate"
 floor card <run_id>
 ```
 
+For scripts and CI gates, `floor run --json "..."` prints one machine-readable summary object (status, check command and exit code, files touched, tests status, privacy, cost, chain integrity); exit codes are unchanged.
+
 ## Sample card and PR receipt
 
 ```text
