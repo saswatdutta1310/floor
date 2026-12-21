@@ -14,6 +14,15 @@ from floor.config import Config, Provider
 from floor.providers import ChatClient, Ladder, ProviderError
 
 _SYS = "You are a focused coding agent. Use the provided tools to solve the task, then call finish."
+_CTX_LIMIT = 4000
+
+
+def clip_context(text: str, limit: int = _CTX_LIMIT) -> str:
+    """Clip long tool results before they enter the conversation context."""
+    if len(text) <= limit:
+        return text
+    keep = limit // 2
+    return f"{text[:keep]}\n...[clipped {len(text) - limit} chars]...\n{text[-keep:]}"
 
 
 def _focused(ctx: tools.ToolContext, text: str, chk: verify.CheckResult) -> str:
@@ -32,7 +41,7 @@ def _run_attempt(
 ) -> tuple[verify.CheckResult, verify.Verdict]:
     client = ChatClient(prov)
     msgs: list[dict[str, Any]] = [{"role": "system", "content": _SYS}, {"role": "user", "content": prompt}]  # noqa: E501
-    for _ in range(25):
+    for _ in range(ctx.cfg.policy.max_turns):
         comp = client.complete(msgs, tools.SCHEMAS)
         db.append(ctx.conn, ctx.task_id, "model_call", {
             "model": comp.model, "tokens_in": comp.tokens_in, "tokens_out": comp.tokens_out,
@@ -49,7 +58,7 @@ def _run_attempt(
             if (res := tools.dispatch(ctx, tc.name, tc.arguments)) is tools.FINISH:
                 finished = True
                 break
-            msgs.append({"role": "tool", "tool_call_id": tc.id, "content": res})
+            msgs.append({"role": "tool", "tool_call_id": tc.id, "content": clip_context(res)})
         if finished:
             break
     db.append(ctx.conn, ctx.task_id, "check_start", {"cmd": check, "attempt": attempt})

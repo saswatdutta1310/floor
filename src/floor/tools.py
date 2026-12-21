@@ -160,7 +160,7 @@ def _run(ctx: ToolContext, argv: str | list[str]) -> str:
     try:
         proc = subprocess.Popen(cmd, cwd=ctx.root, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        out, _ = proc.communicate(timeout=60); rc, timed_out = proc.returncode, False  # noqa: E702
+        out, _ = proc.communicate(timeout=ctx.cfg.policy.run_timeout_s); rc, timed_out = proc.returncode, False  # noqa: E501,E702
     except OSError as exc:
         return json.dumps({"exit_code": 127, "output": str(exc)})
     except subprocess.TimeoutExpired:

@@ -12,7 +12,7 @@ import pytest
 from fake_server import FakeServer
 
 from floor import db, snapshot
-from floor.agent import run_task
+from floor.agent import clip_context, run_task
 from floor.config import Config, Provider
 
 FIXTURE = Path(__file__).parent / "fixtures" / "offbyone"
@@ -48,6 +48,19 @@ def _setup_ws(tmp_path: Path, fixture: Path = FIXTURE) -> Path:
     ws = tmp_path / "ws"
     shutil.copytree(fixture, ws, ignore=shutil.ignore_patterns("__pycache__"))
     return ws
+
+
+def test_clip_context_passes_short_results_through() -> None:
+    assert clip_context("short") == "short"
+    assert clip_context("x" * 4000) == "x" * 4000
+
+
+def test_clip_context_truncates_long_results_with_head_and_tail() -> None:
+    long = "a" * 6000 + "b" * 6000
+    clipped = clip_context(long)
+    assert len(clipped) < 5000
+    assert clipped.startswith("a") and clipped.endswith("b")
+    assert "clipped 8000 chars" in clipped
 
 
 def test_scenario_a_pass_attempt_1_offbyone(tmp_path: Path) -> None:

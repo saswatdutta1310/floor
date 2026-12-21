@@ -107,6 +107,38 @@ def test_cli_run_json_summary(tmp_path: Path) -> None:
     assert obj["tests_status"] == "clean" and obj["attempts"] == 2
 
 
+def test_cli_run_max_turns_is_configurable(tmp_path: Path) -> None:
+    with FakeServer([_tc("search", {"pattern": "assert"}) for _ in range(6)]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        (ws / "floor.toml").write_text(
+            f'{(ws / "floor.toml").read_text()}[project]\ncheck = "{PYTEST_CMD}"\n'
+            '[policy]\nmax_turns = 1\n'
+        )
+        res = runner.invoke(app, ["run", "fix", "--jsonl", "--root", str(ws)])
+    assert res.exit_code == 1
+    events = [json.loads(ln) for ln in res.output.strip().splitlines()]
+    # One turn per attempt, two attempts: the model never gets a second turn.
+    assert sum(1 for e in events if e["kind"] == "model_call") == 2
+    assert sum(1 for e in events if e["kind"] == "tool_call" and e["data"]["name"] == "search") == 2  # noqa: E501
+
+
+def test_cli_run_tool_timeout_is_configurable(tmp_path: Path) -> None:
+    with FakeServer([
+        _tc("run", {"argv": "sleep 5"}),
+        _tc("finish", {"summary": "done"}, "tc2"),
+        _tc("finish", {"summary": "done2"}),
+    ]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        (ws / "floor.toml").write_text(
+            f'{(ws / "floor.toml").read_text()}[project]\ncheck = "{PYTEST_CMD}"\n'
+            '[policy]\nrun_timeout_s = 1\nallow_commands = ["sleep"]\n'
+        )
+        res = runner.invoke(app, ["run", "fix", "--jsonl", "--root", str(ws)])
+    events = [json.loads(ln) for ln in res.output.strip().splitlines()]
+    runs = [e for e in events if e["kind"] == "tool_result" and e["data"].get("name") == "run"]  # noqa: E501
+    assert runs and json.loads(runs[0]["data"]["output"])["timed_out"] is True
+
+
 def test_cli_run_provider_error_fails_cleanly(tmp_path: Path) -> None:
     ws = _setup_ws(tmp_path, "http://127.0.0.1:9")
     (ws / "floor.toml").write_text(f'{(ws / "floor.toml").read_text()}[project]\ncheck = "true"\n')

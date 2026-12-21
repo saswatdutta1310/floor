@@ -56,6 +56,8 @@ class Provider(_Strict):
 class Policy(_Strict):
     max_files: int = 5
     max_lines: int = 200
+    max_turns: int = 25
+    run_timeout_s: int = 60
     allow_write: list[str] = Field(default_factory=list)
     allow_commands: list[str] = Field(
         default_factory=lambda: ["pytest", "python -m pytest", "git status", "git diff"]
