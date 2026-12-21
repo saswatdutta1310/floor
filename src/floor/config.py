@@ -10,7 +10,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -31,6 +31,7 @@ class _Strict(BaseModel):
 
 class Provider(_Strict):
     name: str
+    kind: Literal["openai-compat"] = "openai-compat"
     base_url: str
     model: str
     local: bool = False
@@ -55,6 +56,7 @@ class Provider(_Strict):
 class Policy(_Strict):
     max_files: int = 5
     max_lines: int = 200
+    allow_write: list[str] = Field(default_factory=list)
     allow_commands: list[str] = Field(
         default_factory=lambda: ["pytest", "python -m pytest", "git status", "git diff"]
     )
@@ -65,11 +67,24 @@ class Language(_Strict):
     explain: Literal["en", "hi", "bn"] = "en"
 
 
+class Project(_Strict):
+    check: str | None = None
+
+
 class Config(_Strict):
     providers: list[Provider]
     ladder: list[str] = Field(min_length=1, max_length=2)
     policy: Policy = Field(default_factory=Policy)
+    project: Project = Field(default_factory=Project)
     language: Language = Field(default_factory=Language)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ladder_default(cls, data: Any) -> Any:
+        """Default ladder to all providers in file order (max 2 rungs) when omitted."""
+        if isinstance(data, dict) and not data.get("ladder") and isinstance(data.get("providers"), list):  # noqa: E501
+            data["ladder"] = [p["name"] for p in data["providers"] if isinstance(p, dict) and "name" in p][:2]  # noqa: E501
+        return data
 
     @model_validator(mode="after")
     def _check_ladder(self) -> Config:

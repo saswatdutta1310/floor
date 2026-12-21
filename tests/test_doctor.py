@@ -12,8 +12,22 @@ import pytest
 from typer.testing import CliRunner
 
 from floor.cli import app
-from floor.config import doctor
+from floor.config import doctor, load_config
 from floor.db import append, connect
+
+
+def test_config_accepts_readme_quickstart_schema(tmp_path: Path) -> None:
+    (tmp_path / "floor.toml").write_text(
+        '[project]\ncheck = "pytest -q"\n\n'
+        '[policy]\nallow_write = ["src/", "tests/"]\n\n'
+        '[[providers]]\nname = "local"\nkind = "openai-compat"\n'
+        'base_url = "http://127.0.0.1:11434/v1"\nmodel = "qwen2.5-coder:7b"\nlocal = true\n'
+    )
+    cfg = load_config(tmp_path, env={})
+    assert cfg.project.check == "pytest -q"
+    assert cfg.policy.allow_write == ["src/", "tests/"]
+    assert cfg.providers[0].kind == "openai-compat"
+    assert cfg.providers[0].name == "local"
 
 
 def _write_remote_config(root: Path) -> None:

@@ -104,9 +104,17 @@ def _search(ctx: ToolContext, pattern: str, path: str = ".") -> str:
         for rel, ln, line in [json.loads(row)]
     ]
     return "\n".join(matches)
+def _writable(ctx: ToolContext, rel_p: str) -> None:
+    """Enforce [policy] allow_write prefixes; an empty list allows any in-jail path."""
+    if allow := ctx.cfg.policy.allow_write:
+        ok = any(rel_p == p.rstrip("/") or rel_p.startswith(p if p.endswith("/") else f"{p}/") for p in allow)  # noqa: E501
+        if not ok: raise policy.PolicyError(f"write outside allow_write: {rel_p}")  # noqa: E701
+
+
 def _edit(ctx: ToolContext, path: str, old: str, new: str) -> str:
     target, rel = _safe_path(ctx, path)
     rel_p = rel.as_posix()
+    _writable(ctx, rel_p)
     if findings := policy.scan_text(new):
         raise policy.PolicyError(f"secret detected in edit: {findings[0].kind}")
     if old == "":

@@ -128,6 +128,44 @@ def test_cli_replay_and_card(tmp_path: Path) -> None:
     assert md.exit_code == 0 and "**PASS:" in md.output and "verified" in md.output
 
 
+def test_cli_run_check_from_config(tmp_path: Path) -> None:
+    with FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "fixed"}, "tc2"),
+    ]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        (ws / "floor.toml").write_text(
+            f'{(ws / "floor.toml").read_text()}[project]\ncheck = "{PYTEST_CMD}"\n'
+        )
+        res = runner.invoke(app, ["run", "fix bug", "--root", str(ws)])
+    assert res.exit_code == 0
+    assert "PASS: your check" in res.output
+
+
+def test_cli_run_missing_check_exits_2(tmp_path: Path) -> None:
+    with FakeServer([_tc("finish", {"summary": "x"})]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        res = runner.invoke(app, ["run", "fix", "--root", str(ws)])
+    assert res.exit_code == 2
+    assert "no check command" in res.output
+
+
+def test_cli_run_allow_write_blocks_edit_outside_prefixes(tmp_path: Path) -> None:
+    with FakeServer([
+        _tc("edit", {"path": "offbyone.py", "old": "items[len(items)]", "new": "items[len(items) - 1]"}),  # noqa: E501
+        _tc("finish", {"summary": "blocked, gave up"}, "tc2"),
+        _tc("finish", {"summary": "still blocked"}),
+    ]) as srv:
+        ws = _setup_ws(tmp_path, srv.url)
+        (ws / "floor.toml").write_text(
+            f'{(ws / "floor.toml").read_text()}[project]\ncheck = "{PYTEST_CMD}"\n'
+            '[policy]\nallow_write = ["src/"]\n'
+        )
+        res = runner.invoke(app, ["run", "fix", "--root", str(ws)])
+    assert res.exit_code == 1
+    assert "items[len(items)]" in (ws / "offbyone.py").read_text()  # edit never landed
+
+
 def test_cli_exit_code_tests_modified_is_1(tmp_path: Path) -> None:
     with FakeServer([
         _tc("edit", {"path": "test_offbyone.py", "old": "assert", "new": "assert True or"}),
