@@ -16,7 +16,7 @@ from floor.agent import run_task
 from floor.card import jsonl, plain_lines, reduce, render_card, render_md
 from floor.config import ConfigError, doctor, load_config
 from floor.db import connect, iter_events, list_tasks, verify_chain
-from floor.providers import ChatClient, Ladder
+from floor.providers import ChatClient, Ladder, ProviderError
 from floor.tui import run_tui
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
@@ -82,6 +82,7 @@ def run_cmd(
     try: v = run_task(conn, root, text, check, cfg, allow_test_edits=allow_test_edits, approve=policy.approve)  # noqa: E701,E501
     except KeyboardInterrupt: raise typer.Exit(3) from None  # noqa: E701
     except snapshot.SnapshotError as exc: typer.echo(str(exc), err=True); raise typer.Exit(1) from None  # noqa: E701,E702,E501
+    except ProviderError as exc: typer.echo(f"provider error ({exc.kind}): {exc}", err=True); raise typer.Exit(1) from None  # noqa: E501,E701,E702
     finally:
         if th: stop.set(); th.join(timeout=1.0)  # noqa: E701,E702
         if new_ids := [t.task_id for t in list_tasks(conn) if t.task_id not in before]:

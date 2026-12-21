@@ -94,6 +94,16 @@ def test_cli_run_escalation_declined_exit_3(
     assert res.exit_code == 3
 
 
+def test_cli_run_provider_error_fails_cleanly(tmp_path: Path) -> None:
+    ws = _setup_ws(tmp_path, "http://127.0.0.1:9")
+    (ws / "floor.toml").write_text(f'{(ws / "floor.toml").read_text()}[project]\ncheck = "true"\n')
+    res = runner.invoke(app, ["run", "fix", "--root", str(ws)])
+    assert res.exit_code == 1
+    assert "provider error (connect)" in res.output
+    assert "Traceback" not in res.output
+    assert "FAIL: your check" in res.output  # the card still renders
+
+
 def test_cli_prefix_ambiguous_and_unknown(tmp_path: Path) -> None:
     db_path = tmp_path / "events.db"
     conn = connect(db_path)

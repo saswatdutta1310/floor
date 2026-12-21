@@ -11,7 +11,7 @@ from typing import Any
 
 from floor import db, policy, snapshot, tools, verify
 from floor.config import Config, Provider
-from floor.providers import ChatClient, Ladder
+from floor.providers import ChatClient, Ladder, ProviderError
 
 _SYS = "You are a focused coding agent. Use the provided tools to solve the task, then call finish."
 
@@ -103,6 +103,9 @@ def run_task(
         return v
     except KeyboardInterrupt:
         db.append(conn, task_id, "task_end", {"status": "ABORTED", "reason": "INTERRUPTED"})
+        raise
+    except ProviderError as exc:
+        db.append(conn, task_id, "task_end", {"status": "FAIL", "reason": f"PROVIDER_ERROR:{exc.kind}"})  # noqa: E501
         raise
     finally:
         snapshot.release_lock(root_p)
