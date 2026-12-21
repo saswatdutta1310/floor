@@ -113,6 +113,29 @@ def render_md(s: TaskState) -> str:
         f"- **Undo:** `floor undo {s.task_id}`",
         f"- **Chain:** {'verified' if s.chain_ok else 'LOG INVALID'} (`{(s.chain_head or 'none')[:12]}`)",  # noqa: E501
     ])
+def summary(s: TaskState) -> dict[str, Any]:
+    """Build a machine-readable run summary for scripting and CI gates."""
+    return {
+        "task_id": s.task_id,
+        "status": s.status,
+        "passed": s.status == "PASS",
+        "reason": s.reason,
+        "check_cmd": s.check_cmd,
+        "check_exit_code": s.attempts[-1].exit_code if s.attempts else None,
+        "model": s.attempts[-1].model if s.attempts else None,
+        "attempts": len(s.attempts),
+        "files_touched": list(s.files_touched),
+        "lines_touched": s.lines_touched,
+        "tests_status": s.tests_status,
+        "tamper_paths": list(s.tamper_paths),
+        "privacy": list(s.privacy_tags),
+        "cost": None if s.cost == "unverified" else s.cost,
+        "chain_ok": s.chain_ok,
+        "undone": s.undone,
+        "event_count": s.event_count,
+    }
+
+
 def jsonl(events: Iterable[Event]) -> str:
     """Serialize events as JSON Lines."""
     return "\n".join(json.dumps({"task_id": e.task_id, "seq": e.seq, "ts_ms": e.ts_ms, "kind": e.kind, "data": e.data, "prev": e.prev, "hash": e.hash}, separators=(",", ":")) for e in events)  # noqa: E501

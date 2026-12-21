@@ -1,6 +1,7 @@
 """Typer CLI entrypoint for floor."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -13,7 +14,7 @@ from rich.table import Table
 
 from floor import __version__, coach, policy, snapshot
 from floor.agent import run_task
-from floor.card import jsonl, plain_lines, reduce, render_card, render_md
+from floor.card import jsonl, plain_lines, reduce, render_card, render_md, summary
 from floor.config import ConfigError, doctor, load_config
 from floor.db import connect, iter_events, list_tasks, verify_chain
 from floor.providers import ChatClient, Ladder, ProviderError
@@ -55,6 +56,7 @@ def run_cmd(
     allow_test_edits: Annotated[bool, typer.Option("--allow-test-edits")] = False,
     plain: Annotated[bool, typer.Option("--plain")] = False,
     as_jsonl: Annotated[bool, typer.Option("--jsonl")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
     explain: Annotated[bool, typer.Option("--explain")] = False,
     lang: Annotated[str | None, typer.Option("--lang")] = None,
     root: Annotated[Path, typer.Option("--root")] = Path("."),
@@ -95,6 +97,8 @@ def run_cmd(
             if as_jsonl:
                 for ev in evs:
                     if ev.seq > seen["seq"]: typer.echo(jsonl([ev]))  # noqa: E701
+            elif as_json:
+                typer.echo(json.dumps(summary(st), separators=(",", ":")))
             else:
                 typer.echo(render_card(st))
                 if coach_res is not None: typer.echo(coach.format_coach(coach_res))  # noqa: E701

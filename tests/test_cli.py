@@ -94,6 +94,19 @@ def test_cli_run_escalation_declined_exit_3(
     assert res.exit_code == 3
 
 
+def test_cli_run_json_summary(tmp_path: Path) -> None:
+    with FakeServer([_tc("finish", {"summary": "no edit"}), _tc("finish", {"summary": "no"})]) as srv:  # noqa: E501
+        ws = _setup_ws(tmp_path, srv.url)
+        res = runner.invoke(app, ["run", "fix", "--check", PYTEST_CMD, "--json", "--root", str(ws)])  # noqa: E501
+    assert res.exit_code == 1
+    obj = json.loads(res.output.strip().splitlines()[-1])
+    assert obj["status"] == "FAIL" and obj["passed"] is False
+    assert obj["reason"] == "CHECK_FAILED"
+    assert obj["check_cmd"] == PYTEST_CMD
+    assert obj["task_id"] and obj["chain_ok"] is True
+    assert obj["tests_status"] == "clean" and obj["attempts"] == 2
+
+
 def test_cli_run_provider_error_fails_cleanly(tmp_path: Path) -> None:
     ws = _setup_ws(tmp_path, "http://127.0.0.1:9")
     (ws / "floor.toml").write_text(f'{(ws / "floor.toml").read_text()}[project]\ncheck = "true"\n')
