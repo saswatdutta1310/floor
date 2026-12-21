@@ -145,7 +145,7 @@ def _edit(ctx: ToolContext, path: str, old: str, new: str) -> str:
         ctx.originals[rel_p] = db.put_blob(ctx.conn, target.read_bytes()) if target.is_file() else None  # noqa: E501
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(updated.encode("utf-8"))
-    if rel_p in ctx.test_surface or _is_test_path(rel) or rel_p == "pyproject.toml":
+    if rel_p in ctx.test_surface or _is_test_path(rel) or rel_p in ("pyproject.toml", "package.json"):  # noqa: E501
         db.append(ctx.conn, ctx.task_id, "tamper", {"path": rel_p})
     return json.dumps({"ok": True, "path": rel_p})
 def _run(ctx: ToolContext, argv: str | list[str]) -> str:

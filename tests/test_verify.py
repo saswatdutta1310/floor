@@ -98,6 +98,48 @@ def test_hash_test_surface_edge_cases(tmp_path: Path) -> None:
     assert rep.added == []
 
 
+def test_hash_test_surface_detects_js_surfaces(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "__tests__").mkdir()
+    (tmp_path / "src" / "app.js").write_text("export const x = 1;\n")
+    (tmp_path / "src" / "app.test.js").write_text("import { x } from './app.js'\n")
+    (tmp_path / "__tests__" / "util.spec.ts").write_text("it('works', () => {})\n")
+    (tmp_path / "vitest.config.ts").write_text("export default {}\n")
+    (tmp_path / "package.json").write_text(
+        '{"name": "app", "scripts": {"test": "vitest run"},'
+        ' "vitest": {"include": ["**/*.test.js"]}}\n'
+    )
+
+    before = hash_test_surface(tmp_path)
+    assert set(before) == {
+        "package.json",
+        "vitest.config.ts",
+        "src/app.test.js",
+        "__tests__/util.spec.ts",
+    }
+    assert diff_surface(before, before) == TamperReport([], [], [])
+
+    # A dependency-only package.json edit must NOT trip tamper detection.
+    (tmp_path / "package.json").write_text(
+        '{"name": "app", "version": "2.0.0", "scripts": {"test": "vitest run"},'
+        ' "vitest": {"include": ["**/*.test.js"]}}\n'
+    )
+    assert diff_surface(before, hash_test_surface(tmp_path)) == TamperReport([], [], [])
+
+    # Editing the test script, a JS test file, and the runner config MUST trip it.
+    (tmp_path / "package.json").write_text(
+        '{"name": "app", "scripts": {"test": "vitest run --silent"},'
+        ' "vitest": {"include": ["**/*.test.js"]}}\n'
+    )
+    (tmp_path / "src" / "app.test.js").write_text("import { x } from './app.js'; tampered\n")
+    (tmp_path / "vitest.config.ts").write_text("export default { include: ['other'] }\n")
+
+    rep = diff_surface(before, hash_test_surface(tmp_path))
+    assert rep.added == []
+    assert rep.removed == []
+    assert sorted(rep.modified) == ["package.json", "src/app.test.js", "vitest.config.ts"]
+
+
 def test_run_check_scrubs_env_handles_bad_cmd_and_kills_pg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

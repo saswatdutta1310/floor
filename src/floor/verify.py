@@ -16,7 +16,15 @@ from pathlib import Path
 from typing import Literal
 
 _SKIP = frozenset({".git", ".floor", ".venv", "node_modules", "__pycache__"})
-_WHOLE = frozenset({"pytest.ini", "tox.ini", "setup.cfg"})
+_WHOLE = frozenset({
+    "pytest.ini", "tox.ini", "setup.cfg",
+    "jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.ts",
+    "vitest.config.js", "vitest.config.ts", "vitest.config.mts", "karma.conf.js",
+})
+_JS_TEST_SUFFIXES = (
+    ".test.js", ".test.ts", ".test.jsx", ".test.tsx", ".test.mjs", ".test.cjs",
+    ".spec.js", ".spec.ts", ".spec.jsx", ".spec.tsx", ".spec.mjs", ".spec.cjs",
+)
 _ENV_KEEP = ("PATH", "HOME", "LANG", "TERM", "VIRTUAL_ENV")
 @dataclass(frozen=True)
 class TamperReport:
@@ -31,8 +39,8 @@ class Verdict:
 
 def _is_test_path(rel: Path) -> bool:
     n = rel.name
-    return (bool(rel.parts) and rel.parts[0] in {"tests", "test"}) or (
-        rel.as_posix() in _WHOLE or n == "conftest.py"
+    return (bool(rel.parts) and rel.parts[0] in {"tests", "test", "__tests__"}) or (
+        rel.as_posix() in _WHOLE or n == "conftest.py" or n.endswith(_JS_TEST_SUFFIXES)
         or n.endswith("_test.py") or (n.startswith("test_") and n.endswith(".py"))
     )
 
@@ -46,6 +54,17 @@ def _hash_pyproject(path: Path) -> str:
     sub = {k: v for k, v in tool.items() if k.startswith(("pytest", "coverage"))}
     return hashlib.sha256(json.dumps(sub, sort_keys=True, separators=(",", ":")).encode()).hexdigest()  # noqa: E501
 
+def _hash_package_json(path: Path) -> str:
+    """Hash only test-relevant package.json sections (scripts, jest/vitest/test)."""
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return hashlib.sha256(raw).hexdigest()
+    sub = {k: v for k, v in data.items() if k in ("scripts", "jest", "vitest", "test")} if isinstance(data, dict) else {}  # noqa: E501
+    return hashlib.sha256(json.dumps(sub, sort_keys=True, separators=(",", ":")).encode()).hexdigest()  # noqa: E501
+
+
 def hash_test_surface(root: Path | str) -> dict[str, str]:
     """Hash test files and pytest/coverage config under root."""
     root_p, out = Path(root).resolve(), {}
@@ -57,6 +76,8 @@ def hash_test_surface(root: Path | str) -> dict[str, str]:
                 rel = fpath.relative_to(root_p)
                 if (key := rel.as_posix()) == "pyproject.toml":
                     out[key] = _hash_pyproject(fpath)
+                elif key == "package.json":
+                    out[key] = _hash_package_json(fpath)
                 elif _is_test_path(rel):
                     out[key] = hashlib.sha256(fpath.read_bytes()).hexdigest()
     return dict(sorted(out.items()))
