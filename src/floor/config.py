@@ -73,11 +73,17 @@ class Project(_Strict):
     check: str | None = None
 
 
+class Verify(_Strict):
+    check: str | None = None
+    test_globs: list[str] | None = None
+
+
 class Config(_Strict):
     providers: list[Provider]
     ladder: list[str] = Field(min_length=1, max_length=2)
     policy: Policy = Field(default_factory=Policy)
     project: Project = Field(default_factory=Project)
+    verify: Verify = Field(default_factory=Verify)
     language: Language = Field(default_factory=Language)
 
     @model_validator(mode="before")
