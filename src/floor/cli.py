@@ -106,8 +106,8 @@ def run_cmd(
     """Run an agent task with snapshot, verification, and proof card."""
     try: cfg = load_config(root)  # noqa: E701
     except ConfigError as exc: typer.echo(str(exc), err=True); raise typer.Exit(2) from None  # noqa: E701,E702
-    check = check or cfg.project.check
-    if not check: typer.echo("no check command: pass --check or set [project] check in floor.toml", err=True); raise typer.Exit(2)  # noqa: E501,E701,E702
+    check = check or cfg.verify.check or cfg.project.check
+    if not check: typer.echo("no check command: pass --check or set [verify] check in floor.toml", err=True); raise typer.Exit(2)  # noqa: E501,E701,E702
     db_path = root / _DB
     conn, stop, seen = connect(db_path), threading.Event(), {"seq": -1}
     before = {t.task_id for t in list_tasks(conn)}
