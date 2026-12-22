@@ -67,7 +67,7 @@ def _run_attempt(
         "exit_code": chk.exit_code, "duration_ms": chk.duration_ms,
         "timed_out": chk.timed_out, "tail": chk.tail,
     })
-    tamper = verify.diff_surface(before, verify.hash_test_surface(ctx.root))
+    tamper = verify.diff_surface(before, verify.hash_test_surface(ctx.root, ctx.cfg.verify.test_globs))  # noqa: E501
     return chk, verify.verdict(chk, tamper, allow_test_edits)
 
 
@@ -83,7 +83,7 @@ def run_task(
     snapshot.acquire_lock(root_p)
     try:
         snapshot.take_snapshot(conn, root_p, task_id)
-        before = verify.hash_test_surface(root_p)
+        before = verify.hash_test_surface(root_p, cfg.verify.test_globs)
         db.append(conn, task_id, "test_hash", {"files": before})
         db.append(conn, task_id, "task_start", {"goal": text, "check": check, "allow_test_edits": allow_test_edits})  # noqa: E501
         ctx, ladder = tools.ToolContext(conn, task_id, root_p, cfg, approve, set(before)), Ladder(cfg)  # noqa: E501

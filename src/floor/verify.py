@@ -10,6 +10,7 @@ import signal
 import subprocess
 import time
 import tomllib
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,7 +86,9 @@ def _hash_package_json(path: Path) -> str:
     return hashlib.sha256(json.dumps(sub, sort_keys=True, separators=(",", ":")).encode()).hexdigest()  # noqa: E501
 
 
-def hash_test_surface(root: Path | str) -> dict[str, str]:
+def hash_test_surface(
+    root: Path | str, test_globs: Sequence[str] | None = None,
+) -> dict[str, str]:
     """Hash test files and test config under root."""
     root_p = Path(root).resolve()
     stacks, out = _detect_stacks(root_p), {}
@@ -93,14 +96,19 @@ def hash_test_surface(root: Path | str) -> dict[str, str]:
         dirs[:] = sorted(d for d in dirs if d not in _SKIP)
         for fname in sorted(files):
             fpath = Path(cur) / fname
-            if not fpath.is_symlink():
-                rel = fpath.relative_to(root_p)
-                if (key := rel.as_posix()) == "pyproject.toml":
-                    out[key] = _hash_pyproject(fpath)
-                elif key == "package.json":
-                    out[key] = _hash_package_json(fpath)
-                elif _is_test_path(rel, stacks):
+            if fpath.is_symlink():
+                continue
+            rel = fpath.relative_to(root_p)
+            key = rel.as_posix()
+            if test_globs is not None:
+                if any(rel.match(g) for g in test_globs):
                     out[key] = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            elif key == "pyproject.toml":
+                out[key] = _hash_pyproject(fpath)
+            elif key == "package.json":
+                out[key] = _hash_package_json(fpath)
+            elif _is_test_path(rel, stacks):
+                out[key] = hashlib.sha256(fpath.read_bytes()).hexdigest()
     return dict(sorted(out.items()))
 
 def diff_surface(before: dict[str, str], after: dict[str, str]) -> TamperReport:
