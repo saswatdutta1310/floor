@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import typer
 from rich.console import Console
 from rich.markup import escape
@@ -53,7 +54,10 @@ def _detect_check(root: Path) -> str | None:
 
 
 @app.command("init")
-def init_cmd(root: Annotated[Path, typer.Option("--root")] = Path(".")) -> None:
+def init_cmd(
+    root: Annotated[Path, typer.Option("--root")] = Path("."),
+    probe: Annotated[bool, typer.Option("--probe")] = False,
+) -> None:
     """Create a starter floor.toml with detected stack check command."""
     cfg_path = root / "floor.toml"
     if cfg_path.exists():
@@ -63,6 +67,14 @@ def init_cmd(root: Annotated[Path, typer.Option("--root")] = Path(".")) -> None:
     content = STARTER_TOML + (f'\n[verify]\ncheck = "{check}"\n' if check else "")
     cfg_path.write_text(content, encoding="utf-8")
     typer.echo(f"wrote {cfg_path}" + (f" (check={check!r})" if check else ""))
+    if probe:
+        try:
+            resp = httpx.get("http://localhost:11434/v1/models", timeout=2.0)
+            resp.raise_for_status()
+            models = [m.get("id") for m in resp.json().get("data", []) if isinstance(m, dict)]
+            typer.echo(f"probe: {len(models)} model(s) at http://localhost:11434/v1")
+        except (httpx.HTTPError, ValueError) as exc:
+            typer.echo(f"probe: unreachable ({exc})", err=True)
 
 
 @app.command("doctor")
