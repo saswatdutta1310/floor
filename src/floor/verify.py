@@ -15,9 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-_SKIP = frozenset({".git", ".floor", ".venv", "node_modules", "__pycache__"})
-_WHOLE = frozenset({
-    "pytest.ini", "tox.ini", "setup.cfg",
+_SKIP = frozenset({".git", ".floor", ".venv", "node_modules", "target", "__pycache__"})
+_PY_WHOLE = frozenset({"pytest.ini", "tox.ini", "setup.cfg"})
+_JS_WHOLE = frozenset({
     "jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.ts",
     "vitest.config.js", "vitest.config.ts", "vitest.config.mts", "karma.conf.js",
 })
@@ -37,12 +37,32 @@ class Verdict:
     passed: bool; reason: Literal["PASS", "CHECK_FAILED", "TIMEOUT", "TESTS_MODIFIED"]  # noqa: E702,E501
     tests_status: Literal["clean", "MODIFIED", "ALLOWED"]
 
-def _is_test_path(rel: Path) -> bool:
-    n = rel.name
-    return (bool(rel.parts) and rel.parts[0] in {"tests", "test", "__tests__"}) or (
-        rel.as_posix() in _WHOLE or n == "conftest.py" or n.endswith(_JS_TEST_SUFFIXES)
+def _detect_stacks(root_p: Path) -> set[str]:
+    stacks: set[str] = set()
+    if any((root_p / f).is_file() for f in ("pyproject.toml", *_PY_WHOLE)):
+        stacks.add("python")
+    if (root_p / "package.json").is_file() or any((root_p / f).is_file() for f in _JS_WHOLE):
+        stacks.add("js")
+    if (root_p / "go.mod").is_file():
+        stacks.add("go")
+    if (root_p / "Cargo.toml").is_file():
+        stacks.add("rust")
+    return stacks or {"python", "js"}
+
+
+def _is_test_path(rel: Path, stacks: set[str] | None = None) -> bool:
+    s = stacks if stacks is not None else {"python", "js"}
+    n, p0 = rel.name, rel.parts[0] if rel.parts else ""
+    if "python" in s and (
+        p0 in {"tests", "test"} or rel.as_posix() in _PY_WHOLE or n == "conftest.py"
         or n.endswith("_test.py") or (n.startswith("test_") and n.endswith(".py"))
-    )
+    ):
+        return True
+    if "js" in s and (p0 == "__tests__" or rel.as_posix() in _JS_WHOLE or n.endswith(_JS_TEST_SUFFIXES)):  # noqa: E501
+        return True
+    if "go" in s and n.endswith("_test.go"):
+        return True
+    return "rust" in s and p0 == "tests"
 
 def _hash_pyproject(path: Path) -> str:
     raw = path.read_bytes()
@@ -66,8 +86,9 @@ def _hash_package_json(path: Path) -> str:
 
 
 def hash_test_surface(root: Path | str) -> dict[str, str]:
-    """Hash test files and pytest/coverage config under root."""
-    root_p, out = Path(root).resolve(), {}
+    """Hash test files and test config under root."""
+    root_p = Path(root).resolve()
+    stacks, out = _detect_stacks(root_p), {}
     for cur, dirs, files in os.walk(root_p):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP)
         for fname in sorted(files):
@@ -78,7 +99,7 @@ def hash_test_surface(root: Path | str) -> dict[str, str]:
                     out[key] = _hash_pyproject(fpath)
                 elif key == "package.json":
                     out[key] = _hash_package_json(fpath)
-                elif _is_test_path(rel):
+                elif _is_test_path(rel, stacks):
                     out[key] = hashlib.sha256(fpath.read_bytes()).hexdigest()
     return dict(sorted(out.items()))
 

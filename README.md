@@ -74,3 +74,4 @@ PR receipt (`floor card <run_id> --receipt`):
 - Undo excludes `.git`, `.floor`, virtualenvs, and secrets.
 - Windows approval fails closed (non-TTY or unsupported approval prompts deny by default).
 - Bhasha translation is structure-checked only (backticked tokens, paths, and numbers are verified; language fluency is unverified).
+- Rust inline unit tests live in source files and are not in the test surface.
