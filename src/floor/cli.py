@@ -15,7 +15,7 @@ from rich.table import Table
 from floor import __version__, coach, policy, snapshot
 from floor.agent import run_task
 from floor.card import jsonl, plain_lines, reduce, render_card, render_md, summary
-from floor.config import ConfigError, doctor, load_config
+from floor.config import STARTER_TOML, ConfigError, doctor, load_config
 from floor.db import connect, iter_events, list_tasks, verify_chain
 from floor.providers import ChatClient, Ladder, ProviderError
 from floor.tui import run_tui
@@ -35,6 +35,36 @@ def _resolve(conn: object, prefix: str) -> str:
     if len(m) == 1: return m[0]  # noqa: E701
     typer.echo(f"Ambiguous task prefix {prefix!r}: {', '.join(m)}" if m else f"Unknown task: {prefix}", err=True)  # noqa: E501
     raise typer.Exit(2)
+def _detect_check(root: Path) -> str | None:
+    if any((root / f).is_file() for f in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")):
+        return "pytest -q"
+    if (pkg := root / "package.json").is_file():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict) and isinstance(data.get("scripts"), dict) and data["scripts"].get("test"):  # noqa: E501
+            return "npm test"
+    if (root / "Cargo.toml").is_file():
+        return "cargo test"
+    if (root / "go.mod").is_file():
+        return "go test ./..."
+    return None
+
+
+@app.command("init")
+def init_cmd(root: Annotated[Path, typer.Option("--root")] = Path(".")) -> None:
+    """Create a starter floor.toml with detected stack check command."""
+    cfg_path = root / "floor.toml"
+    if cfg_path.exists():
+        typer.echo(f"{cfg_path} already exists", err=True)
+        raise typer.Exit(2)
+    check = _detect_check(root)
+    content = STARTER_TOML + (f'\n[verify]\ncheck = "{check}"\n' if check else "")
+    cfg_path.write_text(content, encoding="utf-8")
+    typer.echo(f"wrote {cfg_path}" + (f" (check={check!r})" if check else ""))
+
+
 @app.command("doctor")
 def doctor_cmd(root: Annotated[Path, typer.Option("--root")] = Path(".")) -> None:
     """Check environment, config, and secret readiness."""
