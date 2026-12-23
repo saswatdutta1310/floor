@@ -63,7 +63,7 @@ PR receipt (`floor card <run_id> --receipt`):
 ## Safety model
 
 - **Path policy**: writes are restricted to paths matching `allow_write`; `.git`, `.floor`, virtualenvs, and secret files are excluded.
-- **Approval**: non-local providers and sensitive actions require explicit interactive `approve()` before data leaves the machine, and the privacy tag is recorded on the card.
+- **Approval**: non-local providers sensitive actions require explicit interactive `approve()` before data leaves the machine, and the privacy tag is recorded on the card.
 - **Hash-chained log**: every `model_call`, tool call, and check result is appended to `.floor/events.db` with a SHA-256 chain.
 - **Snapshots & undo**: pre-run file state is snapshotted so `floor undo <run_id>` can restore modified files.
 
